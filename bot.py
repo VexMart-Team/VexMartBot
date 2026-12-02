@@ -31,7 +31,7 @@ from telegram.ext import (
 # CONFIG
 # ============================================================
 
-VERSION = "0.50.0"
+VERSION = "0.49.0"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_IDS = {
@@ -150,11 +150,6 @@ def rpc_result_dict(result):
         result = result[0] if result else None
     return result if isinstance(result, dict) else None
 
-
-# ============================================================
-# CALLBACK ANSWER
-# ============================================================
-
 async def safe_query_answer(
     query,
     text=None,
@@ -176,11 +171,6 @@ async def safe_query_answer(
         ):
             print(f"[QUERY ANSWER ERROR] {e}")
 
-
-# ============================================================
-# USERS
-# ============================================================
-
 def get_user(user_id):
     users = db_select(
         "users",
@@ -189,7 +179,6 @@ def get_user(user_id):
     )
 
     return users[0] if users else None
-
 
 def ensure_user(tg_user):
     user = get_user(tg_user.id)
@@ -225,14 +214,12 @@ def ensure_user(tg_user):
 
     return created[0] if created else None
 
-
 def set_role(user_id, role):
     db_update(
         "users",
         {"role": role},
         {"id": user_id},
     )
-
 
 def add_balance(user_id, amount):
     user = get_user(user_id)
@@ -250,7 +237,6 @@ def add_balance(user_id, amount):
 
     return True
 
-
 async def start_vxc_transfer(update, context):
     query = update.callback_query
     context.user_data["vxc_transfer_stage"] = "recipient"
@@ -262,7 +248,6 @@ async def start_vxc_transfer(update, context):
         "Для отмены напиши «отмена»."
     )
     await safe_query_answer(query)
-
 
 async def process_vxc_transfer_text(update, context):
     stage = context.user_data.get("vxc_transfer_stage")
@@ -280,11 +265,11 @@ async def process_vxc_transfer_text(update, context):
         candidate = raw.lstrip("@").strip()
         recipient = None
         if candidate.isdigit():
-            recipient = get_user(int(candidate))
+            recipient = await asyncio.to_thread(get_user, int(candidate))
         else:
             wanted = candidate.casefold()
             recipient = next(
-                (u for u in db_select("users") if str(u.get("username") or "").casefold() == wanted),
+                (u for u in await asyncio.to_thread(db_select, 'users') if str(u.get("username") or "").casefold() == wanted),
                 None,
             )
         if not recipient:
@@ -308,11 +293,7 @@ async def process_vxc_transfer_text(update, context):
             await update.message.reply_text("Введи целое число от 1 до 1 000 000 VXC.")
             return True
         recipient_id = context.user_data.get("vxc_transfer_recipient_id")
-        result = db_rpc("transfer_vxc", {
-            "p_sender_id": update.effective_user.id,
-            "p_recipient_id": recipient_id,
-            "p_amount": amount,
-        })
+        result = await asyncio.to_thread(db_rpc, 'transfer_vxc', {'p_sender_id': update.effective_user.id, 'p_recipient_id': recipient_id, 'p_amount': amount})
         if isinstance(result, list):
             result = result[0] if result else None
         if not isinstance(result, dict):
@@ -321,8 +302,8 @@ async def process_vxc_transfer_text(update, context):
 
         context.user_data.pop("vxc_transfer_stage", None)
         context.user_data.pop("vxc_transfer_recipient_id", None)
-        recipient = get_user(recipient_id)
-        sender = get_user(update.effective_user.id)
+        recipient = await asyncio.to_thread(get_user, recipient_id)
+        sender = await asyncio.to_thread(get_user, update.effective_user.id)
         recipient_name = (sender or {}).get("first_name") or (sender or {}).get("username") or "Пользователь"
         await notify_user(
             context.bot,
@@ -339,17 +320,18 @@ async def process_vxc_transfer_text(update, context):
     context.user_data.pop("vxc_transfer_recipient_id", None)
     return False
 
-
-# ============================================================
-# VEXMART 0.44
-# ============================================================
-
 XP_DAILY_BONUS = 10
+
 XP_PURCHASE = 50
+
 XP_SALE = 50
+
 XP_REVIEW = 15
+
 XP_STORE_CREATE = 100
+
 XP_TASK = 20
+
 XP_PER_LEVEL = 100
 
 def get_user_xp(user_id):
@@ -365,13 +347,13 @@ def get_level_progress(user_id):
 
 async def add_xp(bot, user_id, amount, reason=None):
     if amount <= 0: return False
-    user = get_user(user_id)
+    user = await asyncio.to_thread(get_user, user_id)
     if not user: return False
     old_xp = int(user.get("xp", 0) or 0)
     old_level = (old_xp // XP_PER_LEVEL) + 1
     new_xp = old_xp + amount
     new_level = (new_xp // XP_PER_LEVEL) + 1
-    db_update("users", {"xp": new_xp}, {"id": user_id})
+    await asyncio.to_thread(db_update, 'users', {'xp': new_xp}, {'id': user_id})
     if new_level > old_level:
         await notify_user(bot, user_id, f"🆙 Новый уровень!\n\n⭐ Уровень: {new_level}\n✨ XP: {new_xp}")
     return True
@@ -409,7 +391,7 @@ async def show_leaderboard(update, context, category="xp"):
         "sales": ("💰 Лидерборд по продажам", "sales_count", "продаж"),
     }
     title, field, unit = configs.get(category, configs["xp"])
-    users = get_leaderboard(field)
+    users = await asyncio.to_thread(get_leaderboard, field)
     text = f"{title}\n\n"
     if not users: text += "Пока никого нет."
     else:
@@ -422,7 +404,7 @@ async def show_leaderboard(update, context, category="xp"):
 
 async def open_store(update, context, store_id):
     query = update.callback_query
-    store = get_owned_store(query.from_user.id)
+    store = await asyncio.to_thread(get_owned_store, query.from_user.id)
     if not store or store.get("id") != store_id:
         await safe_query_answer(query, "Только владелец может открыть магазин.", show_alert=True)
         return
@@ -430,20 +412,17 @@ async def open_store(update, context, store_id):
         await safe_query_answer(query, "Магазин уже открыт.")
         return
 
-    updated = db_update("stores", {"status": "open"}, {"id": store_id})
-    refreshed_store = get_store(store_id)
+    updated = await asyncio.to_thread(db_update, 'stores', {'status': 'open'}, {'id': store_id})
+    refreshed_store = await asyncio.to_thread(get_store, store_id)
     if not refreshed_store or not store_is_open(refreshed_store):
         await safe_query_answer(query, "Не удалось открыть магазин. Попробуй ещё раз.", show_alert=True)
         return
 
-    queued = db_select("orders", filters_dict={"store_id": store_id, "status": "queued"})
-    result = rpc_result_dict(db_rpc("activate_queued_orders", {
-        "p_store_id": store_id,
-        "p_seller_id": query.from_user.id,
-    }))
+    queued = await asyncio.to_thread(db_select, 'orders', filters_dict={'store_id': store_id, 'status': 'queued'})
+    result = rpc_result_dict(await asyncio.to_thread(db_rpc, 'activate_queued_orders', {'p_store_id': store_id, 'p_seller_id': query.from_user.id}))
     if result is None:
         # Не оставляем магазин в открытом состоянии с неактивированной очередью.
-        db_update("stores", {"status": "closed"}, {"id": store_id})
+        await asyncio.to_thread(db_update, 'stores', {'status': 'closed'}, {'id': store_id})
         await safe_query_answer(
             query,
             "Не удалось активировать очередь заказов. Магазин оставлен закрытым — попробуй ещё раз.",
@@ -452,7 +431,7 @@ async def open_store(update, context, store_id):
         await my_store(update, context)
         return
 
-    members = get_store_member_ids(store_id)
+    members = await asyncio.to_thread(get_store_member_ids, store_id)
     for order in queued:
         buyer_id = order.get("buyer_id") or order.get("user_id")
         await notify_user(
@@ -460,7 +439,7 @@ async def open_store(update, context, store_id):
             buyer_id,
             f"🟢 Магазин снова открыт!\n\n📦 Заказ #{order.get('id')} снова передан продавцам.",
         )
-        item_text = order_items_text(order)
+        item_text = await asyncio.to_thread(order_items_text, order)
         for member_id in members:
             await notify_user(
                 context.bot,
@@ -476,15 +455,14 @@ async def open_store(update, context, store_id):
     )
     await my_store(update, context)
 
-
 async def close_store(update, context, store_id):
     query = update.callback_query
-    store = get_owned_store(query.from_user.id)
+    store = await asyncio.to_thread(get_owned_store, query.from_user.id)
     if not store or store.get("id") != store_id:
         await safe_query_answer(query, "Только владелец может закрыть магазин.", show_alert=True); return
     if not store_is_open(store):
         await safe_query_answer(query, "Магазин уже закрыт."); return
-    db_update("stores", {"status":"closed"}, {"id":store_id})
+    await asyncio.to_thread(db_update, 'stores', {'status': 'closed'}, {'id': store_id})
     await safe_query_answer(query, "🔴 Магазин закрыт. Новые заказы будут ждать открытия.", show_alert=True)
     await my_store(update, context)
 
@@ -502,25 +480,20 @@ def task_condition(user_id, task):
 
 async def claim_task(update, context, task_id):
     query = update.callback_query; user_id = query.from_user.id
-    tasks = db_select("tasks", filters_dict={"id":task_id,"user_id":user_id}, limit=1)
+    tasks = await asyncio.to_thread(db_select, 'tasks', filters_dict={'id': task_id, 'user_id': user_id}, limit=1)
     if not tasks:
         await safe_query_answer(query,"Задание не найдено.",show_alert=True); return
     task = tasks[0]
     if task.get("completed"):
         await safe_query_answer(query,"Задание уже выполнено.",show_alert=True); return
-    if not task_condition(user_id, task):
+    if not await asyncio.to_thread(task_condition, user_id, task):
         await safe_query_answer(query,"❌ Условие задания ещё не выполнено.",show_alert=True); return
-    db_update("tasks", {"completed":True}, {"id":task_id})
+    await asyncio.to_thread(db_update, 'tasks', {'completed': True}, {'id': task_id})
     reward = int(task.get("reward",0) or 0)
-    if reward: add_balance(user_id,reward)
+    if reward: await asyncio.to_thread(add_balance, user_id, reward)
     await add_xp(context.bot,user_id,XP_TASK,"task")
     await safe_query_answer(query,f"🎉 Задание выполнено! +{reward} VXC",show_alert=True)
     await show_tasks(update,context)
-
-
-# ============================================================
-# STORE HELPERS
-# ============================================================
 
 def get_store(store_id):
     stores = db_select(
@@ -531,7 +504,6 @@ def get_store(store_id):
 
     return stores[0] if stores else None
 
-
 def get_owned_store(user_id):
     stores = db_select(
         "stores",
@@ -541,13 +513,11 @@ def get_owned_store(user_id):
 
     return stores[0] if stores else None
 
-
 def get_store_seller_rows(store_id):
     return db_select(
         "store_sellers",
         filters_dict={"store_id": store_id},
     )
-
 
 def get_store_member_ids(store_id):
     store = get_store(store_id)
@@ -570,7 +540,6 @@ def get_store_member_ids(store_id):
 
     return ids
 
-
 def is_store_member(user_id, store_id):
     store = get_store(store_id)
 
@@ -590,7 +559,6 @@ def is_store_member(user_id, store_id):
     )
 
     return bool(rows)
-
 
 def get_user_stores(user_id):
     result = []
@@ -619,15 +587,9 @@ def get_user_stores(user_id):
 
     return result
 
-
 def get_user_store(user_id):
     stores = get_user_stores(user_id)
     return stores[0] if stores else None
-
-
-# ============================================================
-# PRODUCT HELPERS
-# ============================================================
 
 def get_product(product_id):
     products = db_select(
@@ -637,7 +599,6 @@ def get_product(product_id):
     )
 
     return products[0] if products else None
-
 
 def is_new_product(product):
     created_at = product.get("created_at")
@@ -663,7 +624,6 @@ def is_new_product(product):
     except Exception:
         return False
 
-
 def product_title(product):
     title = product.get(
         "name",
@@ -675,19 +635,12 @@ def product_title(product):
 
     return title
 
-
-
-# ============================================================
-# VEXMART 0.45 — CATEGORIES / SEARCH / MAP
-# ============================================================
-
 def get_categories():
     return db_select(
         "categories",
         order_by="id",
         ascending=True,
     )
-
 
 def get_category(category_id):
     rows = db_select(
@@ -697,25 +650,21 @@ def get_category(category_id):
     )
     return rows[0] if rows else None
 
-
 def get_product_category(product):
     category_id = product.get("category_id")
     if not category_id:
         return None
     return get_category(category_id)
 
-
 def category_name(product):
     category = get_product_category(product)
     return category.get("name") if category else None
-
 
 def _normalize_search_text(value):
     """Нормализует текст для поиска: регистр, ё/е и пунктуацию."""
     text = str(value or "").casefold().replace("ё", "е")
     text = re.sub(r"[^\wа-я0-9]+", " ", text, flags=re.IGNORECASE)
     return " ".join(text.split())
-
 
 def _parse_search_budget(text):
     """Извлекает максимальную цену из запроса."""
@@ -731,7 +680,6 @@ def _parse_search_budget(text):
             except (TypeError, ValueError):
                 pass
     return None
-
 
 def product_search_score(product, query_words, query_text=""):
     """Оценивает совпадение товара с текстом запроса."""
@@ -757,7 +705,6 @@ def product_search_score(product, query_words, query_text=""):
             score += 2
 
     return score
-
 
 def smart_search_products(query_text):
     raw_text = str(query_text or "").strip()
@@ -835,7 +782,6 @@ def smart_search_products(query_text):
     print(f"[SMART SEARCH] matches={len(scored)}")
     return [product for _, product in scored[:20]]
 
-
 def product_button_text(product):
     category = category_name(product)
     suffix = f" · {category}" if category else ""
@@ -845,10 +791,9 @@ def product_button_text(product):
         f"{suffix}"
     )
 
-
 async def show_categories(update, context):
     query = update.callback_query
-    categories = get_categories()
+    categories = await asyncio.to_thread(get_categories)
 
     if not categories:
         await query.edit_message_text(
@@ -886,19 +831,15 @@ async def show_categories(update, context):
     )
     await safe_query_answer(query)
 
-
 async def show_category_products(update, context, category_id):
     query = update.callback_query
-    category = get_category(category_id)
+    category = await asyncio.to_thread(get_category, category_id)
 
     if not category:
         await safe_query_answer(query, "Категория не найдена.")
         return
 
-    products = db_select(
-        "products",
-        filters_dict={"category_id": category_id},
-    )
+    products = await asyncio.to_thread(db_select, 'products', filters_dict={'category_id': category_id})
     if not products:
         await query.edit_message_text(
             f"🗂 {category.get('name')}\n\n"
@@ -916,7 +857,7 @@ async def show_category_products(update, context, category_id):
     buttons = [
         [
             InlineKeyboardButton(
-                product_button_text(product),
+                await asyncio.to_thread(product_button_text, product),
                 callback_data=f"product_{product.get('id')}",
             )
         ]
@@ -937,7 +878,6 @@ async def show_category_products(update, context, category_id):
     )
     await safe_query_answer(query)
 
-
 async def smart_search_start(update, context):
     query = update.callback_query
     context.user_data["awaiting_smart_search"] = True
@@ -957,7 +897,6 @@ async def smart_search_start(update, context):
     )
     await safe_query_answer(query)
 
-
 async def process_smart_search(update, context):
     if not context.user_data.get("awaiting_smart_search"):
         return False
@@ -965,7 +904,7 @@ async def process_smart_search(update, context):
     context.user_data.pop("awaiting_smart_search", None)
 
     query_text = update.message.text.strip()
-    products = smart_search_products(query_text)
+    products = await asyncio.to_thread(smart_search_products, query_text)
 
     if not products:
         await update.message.reply_text(
@@ -978,7 +917,7 @@ async def process_smart_search(update, context):
     buttons = [
         [
             InlineKeyboardButton(
-                product_button_text(product),
+                await asyncio.to_thread(product_button_text, product),
                 callback_data=f"product_{product.get('id')}",
             )
         ]
@@ -998,10 +937,9 @@ async def process_smart_search(update, context):
     )
     return True
 
-
 async def show_store_map(update, context):
     query = update.callback_query
-    stores = db_select("stores")
+    stores = await asyncio.to_thread(db_select, 'stores')
 
     stores_with_location = [
         store for store in stores
@@ -1047,23 +985,19 @@ async def show_store_map(update, context):
     )
     await safe_query_answer(query)
 
-
 async def choose_product_category(update, context, product_id):
     query = update.callback_query
-    product = get_product(product_id)
+    product = await asyncio.to_thread(get_product, product_id)
 
     if not product:
         await safe_query_answer(query, "Товар не найден.")
         return
 
-    if not is_store_member(
-        query.from_user.id,
-        product.get("store_id"),
-    ):
+    if not await asyncio.to_thread(is_store_member, query.from_user.id, product.get('store_id')):
         await safe_query_answer(query, "Нет доступа.", show_alert=True)
         return
 
-    categories = get_categories()
+    categories = await asyncio.to_thread(get_categories)
     buttons = []
 
     for category in categories:
@@ -1098,99 +1032,79 @@ async def choose_product_category(update, context, product_id):
     )
     await safe_query_answer(query)
 
-
 async def set_product_category(update, context, product_id, category_id):
     query = update.callback_query
-    product = get_product(product_id)
+    product = await asyncio.to_thread(get_product, product_id)
 
     if not product:
         await safe_query_answer(query, "Товар не найден.")
         return
 
-    if not is_store_member(
-        query.from_user.id,
-        product.get("store_id"),
-    ):
+    if not await asyncio.to_thread(is_store_member, query.from_user.id, product.get('store_id')):
         await safe_query_answer(query, "Нет доступа.", show_alert=True)
         return
 
     if category_id == 0:
-        db_update(
-            "products",
-            {"category_id": None},
-            {"id": product_id},
-        )
+        await asyncio.to_thread(db_update, 'products', {'category_id': None}, {'id': product_id})
         message = "🚫 Категория товара сброшена."
     else:
-        category = get_category(category_id)
+        category = await asyncio.to_thread(get_category, category_id)
         if not category:
             await safe_query_answer(query, "Категория не найдена.", show_alert=True)
             return
 
-        db_update(
-            "products",
-            {"category_id": category_id},
-            {"id": product_id},
-        )
+        await asyncio.to_thread(db_update, 'products', {'category_id': category_id}, {'id': product_id})
         message = f"🗂 Категория: {category.get('name')}"
 
     await safe_query_answer(query, message, show_alert=True)
     await edit_product_menu(update, context, product_id)
 
-
-
-# ============================================================
-# FAVORITES / SELLER QUESTIONS
-# ============================================================
-
 async def show_favorites(update, context):
     query = update.callback_query
-    rows = db_select("favorites", filters_dict={"user_id": query.from_user.id}, order_by="created_at", ascending=False)
+    rows = await asyncio.to_thread(db_select, 'favorites', filters_dict={'user_id': query.from_user.id}, order_by='created_at', ascending=False)
     buttons = []
     lines = ["❤️ Избранное:\n"]
     for row in rows:
-        product = get_product(row.get("product_id"))
+        product = await asyncio.to_thread(get_product, row.get('product_id'))
         if not product:
             continue
         lines.append(f"• {product.get('name')} — {product.get('price', 0)} VXC")
-        buttons.append([InlineKeyboardButton(product_button_text(product), callback_data=f"product_{product['id']}")])
+        buttons.append([InlineKeyboardButton(await asyncio.to_thread(product_button_text, product), callback_data=f"product_{product['id']}")])
     if not buttons:
         lines.append("Здесь пока пусто. Добавляй товары в избранное на их странице.")
     buttons.append([InlineKeyboardButton("⬅️ Назад", callback_data="back_menu")])
     await query.edit_message_text("\n".join(lines)[:3900], reply_markup=InlineKeyboardMarkup(buttons))
     await safe_query_answer(query)
 
-
 async def toggle_favorite(update, context, product_id):
     query = update.callback_query
-    product = get_product(product_id)
+    product = await asyncio.to_thread(get_product, product_id)
     if not product:
         await safe_query_answer(query, "Товар не найден.", show_alert=True)
         return
     filters = {"user_id": query.from_user.id, "product_id": product_id}
-    existing = db_select("favorites", filters_dict=filters, limit=1)
+    existing = await asyncio.to_thread(db_select, 'favorites', filters_dict=filters, limit=1)
     if existing:
-        db_delete("favorites", filters)
+        await asyncio.to_thread(db_delete, 'favorites', filters)
         await safe_query_answer(query, "Убрано из избранного.")
     else:
-        created = db_insert("favorites", filters)
+        created = await asyncio.to_thread(db_insert, 'favorites', filters)
         if not created:
             await safe_query_answer(query, "Не удалось добавить товар. Возможно, он уже в избранном.", show_alert=True)
             return
         await safe_query_answer(query, "Добавлено в избранное!")
     await show_product(update, context, product_id)
 
-
 async def ask_seller_start(update, context, product_id):
     query = update.callback_query
-    product = get_product(product_id)
+    product = await asyncio.to_thread(get_product, product_id)
     if not product or not product.get("store_id"):
         await safe_query_answer(query, "У этого товара нет доступного продавца.", show_alert=True)
         return
-    if is_store_member(query.from_user.id, product.get("store_id")):
+    if await asyncio.to_thread(is_store_member, query.from_user.id, product.get('store_id')):
         await safe_query_answer(query, "Нельзя задавать вопрос самому себе как продавцу.", show_alert=True)
         return
-    store = get_store(product.get("store_id"))
+    store = await asyncio.to_thread(get_store, product.get('store_id'))
     if not store:
         await safe_query_answer(query, "Магазин не найден.", show_alert=True)
         return
@@ -1199,7 +1113,6 @@ async def ask_seller_start(update, context, product_id):
         f"💬 Вопрос продавцу\n\nТовар: {product.get('name')}\nМагазин: {store.get('name')}\n\nНапиши свой вопрос одним сообщением (до 2000 символов).\nДля отмены напиши «отмена»."
     )
     await safe_query_answer(query)
-
 
 async def process_seller_question_text(update, context):
     product_id = context.user_data.get("seller_question_product_id")
@@ -1213,35 +1126,28 @@ async def process_seller_question_text(update, context):
     if not question or len(question) > 2000:
         await update.message.reply_text("Вопрос должен содержать от 1 до 2000 символов.")
         return True
-    product = get_product(product_id)
+    product = await asyncio.to_thread(get_product, product_id)
     if not product or not product.get("store_id"):
         context.user_data.pop("seller_question_product_id", None)
         await update.message.reply_text("Товар или магазин больше не доступны.")
         return True
-    store = get_store(product.get("store_id"))
+    store = await asyncio.to_thread(get_store, product.get('store_id'))
     if not store:
         context.user_data.pop("seller_question_product_id", None)
         await update.message.reply_text("Магазин больше не существует.")
         return True
     buyer_id = update.effective_user.id
-    if is_store_member(buyer_id, store["id"]):
+    if await asyncio.to_thread(is_store_member, buyer_id, store['id']):
         context.user_data.pop("seller_question_product_id", None)
         await update.message.reply_text("Продавец не может отправлять вопрос самому себе.")
         return True
     seller_id = int(store["owner_id"])
-    created = db_insert("seller_questions", {
-        "product_id": product_id,
-        "store_id": store["id"],
-        "buyer_id": buyer_id,
-        "seller_id": seller_id,
-        "question": question,
-        "status": "open",
-    })
+    created = await asyncio.to_thread(db_insert, 'seller_questions', {'product_id': product_id, 'store_id': store['id'], 'buyer_id': buyer_id, 'seller_id': seller_id, 'question': question, 'status': 'open'})
     if not created:
         await update.message.reply_text("❌ Не удалось отправить вопрос. Попробуй позже.")
         return True
     question_id = created[0].get("id")
-    buyer = get_user(buyer_id)
+    buyer = await asyncio.to_thread(get_user, buyer_id)
     buyer_name = (buyer or {}).get("first_name") or "Покупатель"
     if (buyer or {}).get("username"):
         buyer_name += f" (@{buyer['username']})"
@@ -1253,26 +1159,25 @@ async def process_seller_question_text(update, context):
         f"Вопрос #{question_id}"
     )
     markup = InlineKeyboardMarkup([[InlineKeyboardButton("↩️ Ответить", callback_data=f"answer_question_{question_id}")]])
-    for member_id in get_store_member_ids(store["id"]):
+    for member_id in await asyncio.to_thread(get_store_member_ids, store['id']):
         await notify_user(context.bot, member_id, message, reply_markup=markup)
     context.user_data.pop("seller_question_product_id", None)
     await update.message.reply_text("✅ Вопрос отправлен продавцам магазина!", reply_markup=buyer_menu(buyer_id))
     return True
 
-
 async def show_seller_questions(update, context):
     query = update.callback_query
-    stores = get_user_stores(query.from_user.id)
+    stores = await asyncio.to_thread(get_user_stores, query.from_user.id)
     store_ids = {int(store["id"]) for store in stores}
     if not store_ids:
         await safe_query_answer(query, "У тебя нет магазина.", show_alert=True)
         return
-    rows = db_select("seller_questions", order_by="created_at", ascending=False, limit=30)
+    rows = await asyncio.to_thread(db_select, 'seller_questions', order_by='created_at', ascending=False, limit=30)
     questions = [row for row in rows if row.get("store_id") in store_ids]
     lines = ["💬 Вопросы покупателей:\n"]
     buttons = []
     for row in questions[:20]:
-        product = get_product(row.get("product_id"))
+        product = await asyncio.to_thread(get_product, row.get('product_id'))
         product_name = product.get("name") if product else "Товар удалён"
         status = "🟢 Ответ дан" if row.get("status") == "answered" else "🟡 Ожидает ответа"
         lines.append(f"#{row.get('id')} · {product_name} · {status}")
@@ -1284,15 +1189,14 @@ async def show_seller_questions(update, context):
     await query.edit_message_text("\n".join(lines)[:3900], reply_markup=InlineKeyboardMarkup(buttons))
     await safe_query_answer(query)
 
-
 async def answer_seller_question_start(update, context, question_id):
     query = update.callback_query
-    rows = db_select("seller_questions", filters_dict={"id": question_id}, limit=1)
+    rows = await asyncio.to_thread(db_select, 'seller_questions', filters_dict={'id': question_id}, limit=1)
     if not rows:
         await safe_query_answer(query, "Вопрос не найден.", show_alert=True)
         return
     question = rows[0]
-    if not question.get("store_id") or not is_store_member(query.from_user.id, question.get("store_id")):
+    if not question.get("store_id") or not await asyncio.to_thread(is_store_member, query.from_user.id, question.get('store_id')):
         await safe_query_answer(query, "Нет доступа к этому вопросу.", show_alert=True)
         return
     if question.get("status") != "open":
@@ -1304,7 +1208,6 @@ async def answer_seller_question_start(update, context, question_id):
     )
     await safe_query_answer(query)
 
-
 async def process_seller_question_reply(update, context):
     question_id = context.user_data.get("seller_question_reply_id")
     if question_id is None:
@@ -1313,13 +1216,13 @@ async def process_seller_question_reply(update, context):
     if not answer or len(answer) > 2000:
         await update.message.reply_text("Ответ должен содержать от 1 до 2000 символов.")
         return True
-    rows = db_select("seller_questions", filters_dict={"id": question_id}, limit=1)
+    rows = await asyncio.to_thread(db_select, 'seller_questions', filters_dict={'id': question_id}, limit=1)
     if not rows:
         context.user_data.pop("seller_question_reply_id", None)
         await update.message.reply_text("Вопрос больше не найден.")
         return True
     question = rows[0]
-    if not question.get("store_id") or not is_store_member(update.effective_user.id, question.get("store_id")):
+    if not question.get("store_id") or not await asyncio.to_thread(is_store_member, update.effective_user.id, question.get('store_id')):
         context.user_data.pop("seller_question_reply_id", None)
         await update.message.reply_text("Нет доступа к этому вопросу.")
         return True
@@ -1327,16 +1230,12 @@ async def process_seller_question_reply(update, context):
         context.user_data.pop("seller_question_reply_id", None)
         await update.message.reply_text("На этот вопрос уже ответили.")
         return True
-    updated = db_update("seller_questions", {
-        "answer": answer,
-        "status": "answered",
-        "answered_at": datetime.now(timezone.utc).isoformat(),
-    }, {"id": question_id, "status": "open"})
+    updated = await asyncio.to_thread(db_update, 'seller_questions', {'answer': answer, 'status': 'answered', 'answered_at': datetime.now(timezone.utc).isoformat()}, {'id': question_id, 'status': 'open'})
     if not updated:
         await update.message.reply_text("Не удалось сохранить ответ. Возможно, на вопрос уже ответили.")
         return True
     context.user_data.pop("seller_question_reply_id", None)
-    product = get_product(question.get("product_id"))
+    product = await asyncio.to_thread(get_product, question.get('product_id'))
     await notify_user(
         context.bot,
         question.get("buyer_id"),
@@ -1347,11 +1246,6 @@ async def process_seller_question_reply(update, context):
     )
     await update.message.reply_text("✅ Ответ отправлен покупателю!", reply_markup=seller_menu(update.effective_user.id))
     return True
-
-
-# ============================================================
-# NOTIFICATIONS
-# ============================================================
 
 async def notify_user(
     bot,
@@ -1370,11 +1264,6 @@ async def notify_user(
         print(
             f"[NOTIFY ERROR] user={user_id}: {e}"
         )
-
-
-# ============================================================
-# MENUS
-# ============================================================
 
 def buyer_menu(user_id=None):
     buttons = [
@@ -1456,7 +1345,6 @@ def buyer_menu(user_id=None):
 
     return InlineKeyboardMarkup(buttons)
 
-
 def seller_menu(user_id):
     buttons = [
         [
@@ -1511,11 +1399,6 @@ def seller_menu(user_id):
 
     return InlineKeyboardMarkup(buttons)
 
-
-# ============================================================
-# ACHIEVEMENTS
-# ============================================================
-
 def get_achievement(code):
     rows = db_select(
         "achievements",
@@ -1524,7 +1407,6 @@ def get_achievement(code):
     )
 
     return rows[0] if rows else None
-
 
 def has_achievement(user_id, achievement_id):
     rows = db_select(
@@ -1538,32 +1420,22 @@ def has_achievement(user_id, achievement_id):
 
     return bool(rows)
 
-
 async def award_achievement(
     bot,
     user_id,
     code,
 ):
-    achievement = get_achievement(code)
+    achievement = await asyncio.to_thread(get_achievement, code)
 
     if not achievement:
         return False
 
     achievement_id = achievement["id"]
 
-    if has_achievement(
-        user_id,
-        achievement_id,
-    ):
+    if await asyncio.to_thread(has_achievement, user_id, achievement_id):
         return False
 
-    created = db_insert(
-        "user_achievements",
-        {
-            "user_id": user_id,
-            "achievement_id": achievement_id,
-        },
-    )
+    created = await asyncio.to_thread(db_insert, 'user_achievements', {'user_id': user_id, 'achievement_id': achievement_id})
 
     if not created:
         return False
@@ -1571,10 +1443,7 @@ async def award_achievement(
     reward = achievement.get("reward", 0) or 0
 
     if reward:
-        add_balance(
-            user_id,
-            reward,
-        )
+        await asyncio.to_thread(add_balance, user_id, reward)
 
     await notify_user(
         bot,
@@ -1590,16 +1459,11 @@ async def award_achievement(
 
     return True
 
-
 async def check_basic_achievements(
     bot,
     user_id,
 ):
-    visits = db_select(
-        "bot_visits",
-        filters_dict={"user_id": user_id},
-        limit=1,
-    )
+    visits = await asyncio.to_thread(db_select, 'bot_visits', filters_dict={'user_id': user_id}, limit=1)
 
     if visits:
         await award_achievement(
@@ -1608,11 +1472,7 @@ async def check_basic_achievements(
             "first_visit",
         )
 
-    stores = db_select(
-        "stores",
-        filters_dict={"owner_id": user_id},
-        limit=1,
-    )
+    stores = await asyncio.to_thread(db_select, 'stores', filters_dict={'owner_id': user_id}, limit=1)
 
     if stores:
         await award_achievement(
@@ -1621,7 +1481,7 @@ async def check_basic_achievements(
             "first_store",
         )
 
-    user_stores = get_user_stores(user_id)
+    user_stores = await asyncio.to_thread(get_user_stores, user_id)
 
     if user_stores:
         store_ids = {
@@ -1629,7 +1489,7 @@ async def check_basic_achievements(
             for store in user_stores
         }
 
-        products = db_select("products")
+        products = await asyncio.to_thread(db_select, 'products')
 
         if any(
             p.get("store_id") in store_ids
@@ -1641,11 +1501,7 @@ async def check_basic_achievements(
                 "first_product",
             )
 
-    orders = db_select(
-        "orders",
-        filters_dict={"buyer_id": user_id},
-        limit=1,
-    )
+    orders = await asyncio.to_thread(db_select, 'orders', filters_dict={'buyer_id': user_id}, limit=1)
 
     if orders:
         await award_achievement(
@@ -1654,11 +1510,7 @@ async def check_basic_achievements(
             "first_purchase",
         )
 
-    ratings = db_select(
-        "store_ratings",
-        filters_dict={"user_id": user_id},
-        limit=1,
-    )
+    ratings = await asyncio.to_thread(db_select, 'store_ratings', filters_dict={'user_id': user_id}, limit=1)
 
     if ratings:
         await award_achievement(
@@ -1667,11 +1519,7 @@ async def check_basic_achievements(
             "first_rating",
         )
 
-    reviews = db_select(
-        "product_reviews",
-        filters_dict={"user_id": user_id},
-        limit=1,
-    )
+    reviews = await asyncio.to_thread(db_select, 'product_reviews', filters_dict={'user_id': user_id}, limit=1)
 
     if reviews:
         await award_achievement(
@@ -1680,7 +1528,6 @@ async def check_basic_achievements(
             "first_review",
         )
 
-
 async def show_achievements(
     update,
     context,
@@ -1688,16 +1535,9 @@ async def show_achievements(
     query = update.callback_query
     user_id = query.from_user.id
 
-    achievements = db_select(
-        "achievements",
-        order_by="id",
-        ascending=True,
-    )
+    achievements = await asyncio.to_thread(db_select, 'achievements', order_by='id', ascending=True)
 
-    earned = db_select(
-        "user_achievements",
-        filters_dict={"user_id": user_id},
-    )
+    earned = await asyncio.to_thread(db_select, 'user_achievements', filters_dict={'user_id': user_id})
 
     earned_ids = {
         row.get("achievement_id")
@@ -1739,11 +1579,6 @@ async def show_achievements(
 
     await safe_query_answer(query)
 
-
-# ============================================================
-# DAILY BONUS
-# ============================================================
-
 def get_daily_bonus(user_id):
     rows = db_select(
         "daily_bonuses",
@@ -1753,6 +1588,90 @@ def get_daily_bonus(user_id):
 
     return rows[0] if rows else None
 
+# ============================================================
+# LOAD THE FOUR CONNECTED CODE MODULES
+# ============================================================
+import bot_part2 as _part2
+import bot_part3 as _part3
+import bot_part4 as _part4
+import bot_part5 as _part5
+
+# All companion modules share one function namespace so handlers can call
+# helpers located in any file without circular-import problems.
+_shared_namespace = dict(globals())
+for _module in (_part2, _part3, _part4, _part5):
+    _shared_namespace.update({k: v for k, v in vars(_module).items() if not k.startswith('__')})
+globals().update(_shared_namespace)
+for _module in (_part2, _part3, _part4, _part5):
+    _module.__dict__.update(_shared_namespace)
+
+def main():
+    application = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .post_init(
+            start_web_server
+        )
+        .post_shutdown(
+            stop_web_server
+        )
+        .build()
+    )
+
+    application.add_handler(
+        CommandHandler(
+            "start",
+            start,
+        )
+    )
+
+    application.add_handler(
+        CommandHandler(
+            "salary",
+            salary_command,
+        )
+    )
+    application.add_handler(CommandHandler("diagnostics", diagnostics_command))
+
+    application.add_handler(
+        CallbackQueryHandler(
+            callback_router,
+        )
+    )
+
+    application.add_handler(
+        MessageHandler(
+            filters.LOCATION,
+            location_handler,
+        )
+    )
+
+    application.add_handler(
+        MessageHandler(
+            filters.TEXT
+            & ~filters.COMMAND,
+            text_handler,
+        )
+    )
+
+    application.add_error_handler(
+        error_handler
+    )
+
+    print(
+        f"🚀 VexMart {VERSION} starting..."
+    )
+
+    application.run_polling(
+        drop_pending_updates=True
+    )
+
+
+if __name__ == "__main__":
+    main()
+# VexMart module extension. Shared names are injected by bot.py after imports.
+from bot import *
+import bot as _bot
 
 async def claim_daily_bonus(
     update,
@@ -1763,18 +1682,10 @@ async def claim_daily_bonus(
 
     now = datetime.now(timezone.utc)
 
-    bonus = get_daily_bonus(user_id)
+    bonus = await asyncio.to_thread(get_daily_bonus, user_id)
 
     if not bonus:
-        created = db_insert(
-            "daily_bonuses",
-            {
-                "user_id": user_id,
-                "last_claimed_at": now.isoformat(),
-                "streak": 1,
-                "total_claims": 1,
-            },
-        )
+        created = await asyncio.to_thread(db_insert, 'daily_bonuses', {'user_id': user_id, 'last_claimed_at': now.isoformat(), 'streak': 1, 'total_claims': 1})
 
         if not created:
             await safe_query_answer(
@@ -1850,25 +1761,9 @@ async def claim_daily_bonus(
             100,
         )
 
-        db_update(
-            "daily_bonuses",
-            {
-                "last_claimed_at":
-                    now.isoformat(),
-                "streak": streak,
-                "total_claims":
-                    (bonus.get("total_claims", 0) or 0)
-                    + 1,
-                "updated_at":
-                    now.isoformat(),
-            },
-            {"user_id": user_id},
-        )
+        await asyncio.to_thread(db_update, 'daily_bonuses', {'last_claimed_at': now.isoformat(), 'streak': streak, 'total_claims': (bonus.get('total_claims', 0) or 0) + 1, 'updated_at': now.isoformat()}, {'user_id': user_id})
 
-    add_balance(
-        user_id,
-        reward,
-    )
+    await asyncio.to_thread(add_balance, user_id, reward)
 
     await add_xp(
         context.bot,
@@ -1877,7 +1772,7 @@ async def claim_daily_bonus(
         "daily_bonus",
     )
 
-    bonus = get_daily_bonus(user_id)
+    bonus = await asyncio.to_thread(get_daily_bonus, user_id)
 
     streak = (
         bonus.get("streak", 1)
@@ -1927,11 +1822,6 @@ async def claim_daily_bonus(
         ),
     )
 
-
-# ============================================================
-# START
-# ============================================================
-
 async def start(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -1945,14 +1835,9 @@ async def start(
         if handled:
             return
 
-    ensure_user(user)
+    await asyncio.to_thread(ensure_user, user)
 
-    db_insert(
-        "bot_visits",
-        {
-            "user_id": user.id,
-        },
-    )
+    await asyncio.to_thread(db_insert, 'bot_visits', {'user_id': user.id})
 
     await check_basic_achievements(
         context.bot,
@@ -1967,11 +1852,6 @@ async def start(
         ),
     )
 
-
-# ============================================================
-# PROFILE
-# ============================================================
-
 async def show_profile(
     update,
     context,
@@ -1979,7 +1859,7 @@ async def show_profile(
     query = update.callback_query
 
     user_id = query.from_user.id
-    user = get_user(user_id)
+    user = await asyncio.to_thread(get_user, user_id)
 
     if not user:
         await safe_query_answer(
@@ -2004,9 +1884,7 @@ async def show_profile(
         0,
     ) or 0
 
-    bonus = get_daily_bonus(
-        user_id
-    )
+    bonus = await asyncio.to_thread(get_daily_bonus, user_id)
 
     streak = (
         bonus.get("streak", 0)
@@ -2014,12 +1892,7 @@ async def show_profile(
         else 0
     )
 
-    earned = db_select(
-        "user_achievements",
-        filters_dict={
-            "user_id": user_id,
-        },
-    )
+    earned = await asyncio.to_thread(db_select, 'user_achievements', filters_dict={'user_id': user_id})
 
     text = (
         "👤 Профиль\n\n"
@@ -2030,7 +1903,7 @@ async def show_profile(
         f"ID: {user_id}\n"
         f"Роль: {role_text}\n"
         f"💰 Баланс: {balance} VXC\n\n"
-        f"⭐ Уровень: {get_user_level(user_id)}\n"
+        f"⭐ Уровень: {await asyncio.to_thread(get_user_level, user_id)}\n"
         f"✨ XP: {user.get('xp', 0) or 0}\n"
         f"🛒 Покупок: {user.get('purchase_count', 0) or 0}\n"
         f"💰 Продаж: {user.get('sales_count', 0) or 0}\n\n"
@@ -2078,11 +1951,6 @@ async def show_profile(
 
     await safe_query_answer(query)
 
-
-# ============================================================
-# STORES
-# ============================================================
-
 def get_store_rating(store_id):
     ratings = db_select(
         "store_ratings",
@@ -2099,18 +1967,13 @@ def get_store_rating(store_id):
 
     return total / len(ratings), len(ratings)
 
-
 async def show_stores(
     update,
     context,
 ):
     query = update.callback_query
 
-    stores = db_select(
-        "stores",
-        order_by="created_at",
-        ascending=False,
-    )
+    stores = await asyncio.to_thread(db_select, 'stores', order_by='created_at', ascending=False)
 
     if not stores:
         await query.edit_message_text(
@@ -2131,9 +1994,7 @@ async def show_stores(
     buttons = []
 
     for store in stores:
-        rating, count = get_store_rating(
-            store["id"]
-        )
+        rating, count = await asyncio.to_thread(get_store_rating, store['id'])
 
         rating_text = ""
 
@@ -2173,7 +2034,6 @@ async def show_stores(
 
     await safe_query_answer(query)
 
-
 async def show_store(
     update,
     context,
@@ -2181,7 +2041,7 @@ async def show_store(
 ):
     query = update.callback_query
 
-    store = get_store(store_id)
+    store = await asyncio.to_thread(get_store, store_id)
 
     if not store:
         await safe_query_answer(
@@ -2192,27 +2052,15 @@ async def show_store(
 
     user_id = query.from_user.id
 
-    products = db_select(
-        "products",
-        filters_dict={
-            "store_id": store_id,
-        },
-    )
+    products = await asyncio.to_thread(db_select, 'products', filters_dict={'store_id': store_id})
 
-    member = is_store_member(
-        user_id,
-        store_id,
-    )
+    member = await asyncio.to_thread(is_store_member, user_id, store_id)
 
-    seller_rows = get_store_seller_rows(
-        store_id
-    )
+    seller_rows = await asyncio.to_thread(get_store_seller_rows, store_id)
 
     seller_count = 1 + len(seller_rows)
 
-    owner = get_user(
-        store.get("owner_id")
-    )
+    owner = await asyncio.to_thread(get_user, store.get('owner_id'))
 
     seller_names = []
 
@@ -2224,9 +2072,7 @@ async def show_store(
         )
 
     for row in seller_rows:
-        seller = get_user(
-            row.get("user_id")
-        )
+        seller = await asyncio.to_thread(get_user, row.get('user_id'))
 
         if seller:
             seller_names.append(
@@ -2235,9 +2081,7 @@ async def show_store(
                 or "Продавец"
             )
 
-    rating, rating_count = get_store_rating(
-        store_id
-    )
+    rating, rating_count = await asyncio.to_thread(get_store_rating, store_id)
 
     rating_text = (
         f"⭐ Рейтинг: {rating:.1f}/5 "
@@ -2266,7 +2110,7 @@ async def show_store(
         buttons.append(
             [
                 InlineKeyboardButton(
-                    product_button_text(product),
+                    await asyncio.to_thread(product_button_text, product),
                     callback_data=(
                         f"product_{product['id']}"
                     ),
@@ -2318,11 +2162,6 @@ async def show_store(
 
     await safe_query_answer(query)
 
-
-# ============================================================
-# STORE RATING
-# ============================================================
-
 async def rate_store_menu(
     update,
     context,
@@ -2330,7 +2169,7 @@ async def rate_store_menu(
 ):
     query = update.callback_query
 
-    store = get_store(store_id)
+    store = await asyncio.to_thread(get_store, store_id)
 
     if not store:
         await safe_query_answer(
@@ -2378,7 +2217,6 @@ async def rate_store_menu(
 
     await safe_query_answer(query)
 
-
 async def set_store_rating(
     update,
     context,
@@ -2388,7 +2226,7 @@ async def set_store_rating(
     query = update.callback_query
     user_id = query.from_user.id
 
-    store = get_store(store_id)
+    store = await asyncio.to_thread(get_store, store_id)
 
     if not store:
         await safe_query_answer(
@@ -2397,41 +2235,15 @@ async def set_store_rating(
         )
         return
 
-    existing = db_select(
-        "store_ratings",
-        filters_dict={
-            "store_id": store_id,
-            "user_id": user_id,
-        },
-        limit=1,
-    )
+    existing = await asyncio.to_thread(db_select, 'store_ratings', filters_dict={'store_id': store_id, 'user_id': user_id}, limit=1)
 
     if existing:
-        db_update(
-            "store_ratings",
-            {
-                "rating": rating,
-                "updated_at":
-                    datetime.now(
-                        timezone.utc
-                    ).isoformat(),
-            },
-            {
-                "id": existing[0]["id"],
-            },
-        )
+        await asyncio.to_thread(db_update, 'store_ratings', {'rating': rating, 'updated_at': datetime.now(timezone.utc).isoformat()}, {'id': existing[0]['id']})
 
         message = "⭐ Оценка магазина обновлена!"
 
     else:
-        created = db_insert(
-            "store_ratings",
-            {
-                "store_id": store_id,
-                "user_id": user_id,
-                "rating": rating,
-            },
-        )
+        created = await asyncio.to_thread(db_insert, 'store_ratings', {'store_id': store_id, 'user_id': user_id, 'rating': rating})
 
         if not created:
             await safe_query_answer(
@@ -2459,11 +2271,6 @@ async def set_store_rating(
         store_id,
     )
 
-
-# ============================================================
-# JOIN STORE
-# ============================================================
-
 async def join_store(
     update,
     context,
@@ -2472,7 +2279,7 @@ async def join_store(
     query = update.callback_query
 
     user_id = query.from_user.id
-    store = get_store(store_id)
+    store = await asyncio.to_thread(get_store, store_id)
 
     if not store:
         await safe_query_answer(
@@ -2481,24 +2288,14 @@ async def join_store(
         )
         return
 
-    if is_store_member(
-        user_id,
-        store_id,
-    ):
+    if await asyncio.to_thread(is_store_member, user_id, store_id):
         await safe_query_answer(
             query,
             "Ты уже продавец этого магазина.",
         )
         return
 
-    existing = db_select(
-        "store_seller_requests",
-        filters_dict={
-            "store_id": store_id,
-            "sender_id": user_id,
-            "status": "pending",
-        },
-    )
+    existing = await asyncio.to_thread(db_select, 'store_seller_requests', filters_dict={'store_id': store_id, 'sender_id': user_id, 'status': 'pending'})
 
     if existing:
         await safe_query_answer(
@@ -2507,16 +2304,7 @@ async def join_store(
         )
         return
 
-    request = db_insert(
-        "store_seller_requests",
-        {
-            "store_id": store_id,
-            "sender_id": user_id,
-            "receiver_id":
-                store.get("owner_id"),
-            "status": "pending",
-        },
-    )
+    request = await asyncio.to_thread(db_insert, 'store_seller_requests', {'store_id': store_id, 'sender_id': user_id, 'receiver_id': store.get('owner_id'), 'status': 'pending'})
 
     if not request:
         await safe_query_answer(
@@ -2562,11 +2350,6 @@ async def join_store(
         "Запрос отправлен владельцу магазина!",
     )
 
-
-# ============================================================
-# SELLER REQUESTS
-# ============================================================
-
 async def show_seller_requests(
     update,
     context,
@@ -2575,7 +2358,7 @@ async def show_seller_requests(
 
     user_id = query.from_user.id
 
-    stores = get_user_stores(user_id)
+    stores = await asyncio.to_thread(get_user_stores, user_id)
 
     if not stores:
         await safe_query_answer(
@@ -2589,9 +2372,7 @@ async def show_seller_requests(
         for store in stores
     ]
 
-    requests = db_select(
-        "store_seller_requests"
-    )
+    requests = await asyncio.to_thread(db_select, 'store_seller_requests')
 
     requests = [
         r
@@ -2623,13 +2404,9 @@ async def show_seller_requests(
     buttons = []
 
     for request in requests:
-        sender = get_user(
-            request.get("sender_id")
-        )
+        sender = await asyncio.to_thread(get_user, request.get('sender_id'))
 
-        store = get_store(
-            request.get("store_id")
-        )
+        store = await asyncio.to_thread(get_store, request.get('store_id'))
 
         sender_name = (
             sender.get("first_name")
@@ -2677,11 +2454,6 @@ async def show_seller_requests(
 
     await safe_query_answer(query)
 
-
-# ============================================================
-# APPROVE / REJECT REQUEST
-# ============================================================
-
 async def approve_request(
     update,
     context,
@@ -2690,11 +2462,7 @@ async def approve_request(
     query = update.callback_query
     user_id = query.from_user.id
 
-    requests = db_select(
-        "store_seller_requests",
-        filters_dict={"id": request_id},
-        limit=1,
-    )
+    requests = await asyncio.to_thread(db_select, 'store_seller_requests', filters_dict={'id': request_id}, limit=1)
 
     if not requests:
         await safe_query_answer(
@@ -2721,7 +2489,7 @@ async def approve_request(
 
     store_id = request.get("store_id")
 
-    store = get_store(store_id)
+    store = await asyncio.to_thread(get_store, store_id)
 
     if not store or store.get("owner_id") != user_id:
         await safe_query_answer(
@@ -2734,28 +2502,12 @@ async def approve_request(
         "sender_id"
     )
 
-    if not is_store_member(
-        requester_id,
-        store_id,
-    ):
-        db_insert(
-            "store_sellers",
-            {
-                "store_id": store_id,
-                "user_id": requester_id,
-            },
-        )
+    if not await asyncio.to_thread(is_store_member, requester_id, store_id):
+        await asyncio.to_thread(db_insert, 'store_sellers', {'store_id': store_id, 'user_id': requester_id})
 
-    db_update(
-        "store_seller_requests",
-        {"status": "accepted"},
-        {"id": request_id},
-    )
+    await asyncio.to_thread(db_update, 'store_seller_requests', {'status': 'accepted'}, {'id': request_id})
 
-    set_role(
-        requester_id,
-        "seller",
-    )
+    await asyncio.to_thread(set_role, requester_id, 'seller')
 
     await query.edit_message_text(
         "✅ Запрос одобрен.\n\n"
@@ -2774,7 +2526,6 @@ async def approve_request(
         ),
     )
 
-
 async def reject_request(
     update,
     context,
@@ -2783,11 +2534,7 @@ async def reject_request(
     query = update.callback_query
     user_id = query.from_user.id
 
-    requests = db_select(
-        "store_seller_requests",
-        filters_dict={"id": request_id},
-        limit=1,
-    )
+    requests = await asyncio.to_thread(db_select, 'store_seller_requests', filters_dict={'id': request_id}, limit=1)
 
     if not requests:
         await safe_query_answer(
@@ -2813,7 +2560,7 @@ async def reject_request(
         return
 
     store_id = request.get("store_id")
-    store = get_store(store_id)
+    store = await asyncio.to_thread(get_store, store_id)
 
     if not store or store.get("owner_id") != user_id:
         await safe_query_answer(
@@ -2826,11 +2573,7 @@ async def reject_request(
         "sender_id"
     )
 
-    db_update(
-        "store_seller_requests",
-        {"status": "rejected"},
-        {"id": request_id},
-    )
+    await asyncio.to_thread(db_update, 'store_seller_requests', {'status': 'rejected'}, {'id': request_id})
 
     await query.edit_message_text(
         "❌ Запрос отклонён."
@@ -2847,11 +2590,6 @@ async def reject_request(
         ),
     )
 
-
-# ============================================================
-# ADD SELLER
-# ============================================================
-
 async def add_seller(
     update,
     context,
@@ -2860,7 +2598,7 @@ async def add_seller(
 
     user_id = query.from_user.id
 
-    store = get_owned_store(user_id)
+    store = await asyncio.to_thread(get_owned_store, user_id)
 
     if not store:
         await safe_query_answer(
@@ -2882,7 +2620,6 @@ async def add_seller(
     )
 
     await safe_query_answer(query)
-
 
 async def process_seller_username(
     update,
@@ -2912,9 +2649,7 @@ async def process_seller_username(
         update.effective_user.id
     )
 
-    store = get_owned_store(
-        current_user_id
-    )
+    store = await asyncio.to_thread(get_owned_store, current_user_id)
 
     if not store:
         await update.message.reply_text(
@@ -2923,13 +2658,7 @@ async def process_seller_username(
         )
         return True
 
-    users = db_select(
-        "users",
-        filters_dict={
-            "username": username,
-        },
-        limit=1,
-    )
+    users = await asyncio.to_thread(db_select, 'users', filters_dict={'username': username}, limit=1)
 
     if not users:
         await update.message.reply_text(
@@ -2946,24 +2675,13 @@ async def process_seller_username(
         )
         return True
 
-    if is_store_member(
-        friend_id,
-        store["id"],
-    ):
+    if await asyncio.to_thread(is_store_member, friend_id, store['id']):
         await update.message.reply_text(
             "ℹ️ Этот пользователь уже продавец."
         )
         return True
 
-    existing = db_select(
-        "store_seller_requests",
-        filters_dict={
-            "store_id": store["id"],
-            "sender_id": current_user_id,
-            "receiver_id": friend_id,
-            "status": "pending",
-        },
-    )
+    existing = await asyncio.to_thread(db_select, 'store_seller_requests', filters_dict={'store_id': store['id'], 'sender_id': current_user_id, 'receiver_id': friend_id, 'status': 'pending'})
 
     if existing:
         await update.message.reply_text(
@@ -2971,15 +2689,7 @@ async def process_seller_username(
         )
         return True
 
-    created = db_insert(
-        "store_seller_requests",
-        {
-            "store_id": store["id"],
-            "sender_id": current_user_id,
-            "receiver_id": friend_id,
-            "status": "pending",
-        },
-    )
+    created = await asyncio.to_thread(db_insert, 'store_seller_requests', {'store_id': store['id'], 'sender_id': current_user_id, 'receiver_id': friend_id, 'status': 'pending'})
 
     if not created:
         await update.message.reply_text(
@@ -3024,11 +2734,6 @@ async def process_seller_username(
 
     return True
 
-
-# ============================================================
-# INVITE APPROVAL
-# ============================================================
-
 async def approve_invite(
     update,
     context,
@@ -3037,11 +2742,7 @@ async def approve_invite(
     query = update.callback_query
     user_id = query.from_user.id
 
-    requests = db_select(
-        "store_seller_requests",
-        filters_dict={"id": request_id},
-        limit=1,
-    )
+    requests = await asyncio.to_thread(db_select, 'store_seller_requests', filters_dict={'id': request_id}, limit=1)
 
     if not requests:
         await safe_query_answer(
@@ -3068,30 +2769,14 @@ async def approve_invite(
 
     store_id = request["store_id"]
 
-    if not is_store_member(
-        user_id,
-        store_id,
-    ):
-        db_insert(
-            "store_sellers",
-            {
-                "store_id": store_id,
-                "user_id": user_id,
-            },
-        )
+    if not await asyncio.to_thread(is_store_member, user_id, store_id):
+        await asyncio.to_thread(db_insert, 'store_sellers', {'store_id': store_id, 'user_id': user_id})
 
-    db_update(
-        "store_seller_requests",
-        {"status": "accepted"},
-        {"id": request_id},
-    )
+    await asyncio.to_thread(db_update, 'store_seller_requests', {'status': 'accepted'}, {'id': request_id})
 
-    set_role(
-        user_id,
-        "seller",
-    )
+    await asyncio.to_thread(set_role, user_id, 'seller')
 
-    store = get_store(store_id)
+    store = await asyncio.to_thread(get_store, store_id)
 
     await query.edit_message_text(
         "🎉 Ты принял приглашение!\n\n"
@@ -3101,7 +2786,6 @@ async def approve_invite(
 
     await safe_query_answer(query)
 
-
 async def reject_invite(
     update,
     context,
@@ -3110,11 +2794,7 @@ async def reject_invite(
     query = update.callback_query
     user_id = query.from_user.id
 
-    requests = db_select(
-        "store_seller_requests",
-        filters_dict={"id": request_id},
-        limit=1,
-    )
+    requests = await asyncio.to_thread(db_select, 'store_seller_requests', filters_dict={'id': request_id}, limit=1)
 
     if not requests:
         await safe_query_answer(
@@ -3139,22 +2819,13 @@ async def reject_invite(
         )
         return
 
-    db_update(
-        "store_seller_requests",
-        {"status": "rejected"},
-        {"id": request_id},
-    )
+    await asyncio.to_thread(db_update, 'store_seller_requests', {'status': 'rejected'}, {'id': request_id})
 
     await query.edit_message_text(
         "❌ Ты отклонил приглашение."
     )
 
     await safe_query_answer(query)
-
-
-# ============================================================
-# STORE EDIT
-# ============================================================
 
 async def edit_store_menu(
     update,
@@ -3163,7 +2834,7 @@ async def edit_store_menu(
     query = update.callback_query
     user_id = query.from_user.id
 
-    store = get_owned_store(user_id)
+    store = await asyncio.to_thread(get_owned_store, user_id)
 
     if not store:
         await safe_query_answer(
@@ -3218,7 +2889,6 @@ async def edit_store_menu(
 
     await safe_query_answer(query)
 
-
 async def edit_store_field(
     update,
     context,
@@ -3229,7 +2899,7 @@ async def edit_store_field(
 
     user_id = query.from_user.id
 
-    store = get_owned_store(user_id)
+    store = await asyncio.to_thread(get_owned_store, user_id)
 
     if not store or store["id"] != store_id:
         await safe_query_answer(
@@ -3256,7 +2926,6 @@ async def edit_store_field(
     )
 
     await safe_query_answer(query)
-
 
 async def process_store_edit(
     update,
@@ -3285,9 +2954,7 @@ async def process_store_edit(
     store_id = data["store_id"]
     field = data["field"]
 
-    store = get_owned_store(
-        update.effective_user.id
-    )
+    store = await asyncio.to_thread(get_owned_store, update.effective_user.id)
 
     if not store or store["id"] != store_id:
         await update.message.reply_text(
@@ -3295,11 +2962,7 @@ async def process_store_edit(
         )
         return True
 
-    db_update(
-        "stores",
-        {field: value},
-        {"id": store_id},
-    )
+    await asyncio.to_thread(db_update, 'stores', {field: value}, {'id': store_id})
 
     await update.message.reply_text(
         "✅ Магазин обновлён!",
@@ -3310,20 +2973,13 @@ async def process_store_edit(
 
     return True
 
-
-# ============================================================
-# STORE DELETE
-# ============================================================
-
 async def delete_store_confirm(
     update,
     context,
 ):
     query = update.callback_query
 
-    store = get_owned_store(
-        query.from_user.id
-    )
+    store = await asyncio.to_thread(get_owned_store, query.from_user.id)
 
     if not store:
         await safe_query_answer(
@@ -3359,7 +3015,6 @@ async def delete_store_confirm(
 
     await safe_query_answer(query)
 
-
 async def delete_store(
     update,
     context,
@@ -3367,9 +3022,7 @@ async def delete_store(
 ):
     query = update.callback_query
 
-    store = get_owned_store(
-        query.from_user.id
-    )
+    store = await asyncio.to_thread(get_owned_store, query.from_user.id)
 
     if not store or store["id"] != store_id:
         await safe_query_answer(
@@ -3378,55 +3031,26 @@ async def delete_store(
         )
         return
 
-    products = db_select(
-        "products",
-        filters_dict={
-            "store_id": store_id,
-        },
-    )
+    products = await asyncio.to_thread(db_select, 'products', filters_dict={'store_id': store_id})
 
     for product in products:
         product_id = product["id"]
 
-        db_delete(
-            "cart",
-            {"product_id": product_id},
-        )
+        await asyncio.to_thread(db_delete, 'cart', {'product_id': product_id})
 
-        db_delete(
-            "product_reviews",
-            {"product_id": product_id},
-        )
+        await asyncio.to_thread(db_delete, 'product_reviews', {'product_id': product_id})
 
-    db_delete(
-        "products",
-        {"store_id": store_id},
-    )
+    await asyncio.to_thread(db_delete, 'products', {'store_id': store_id})
 
-    db_delete(
-        "store_sellers",
-        {"store_id": store_id},
-    )
+    await asyncio.to_thread(db_delete, 'store_sellers', {'store_id': store_id})
 
-    db_delete(
-        "store_seller_requests",
-        {"store_id": store_id},
-    )
+    await asyncio.to_thread(db_delete, 'store_seller_requests', {'store_id': store_id})
 
-    db_delete(
-        "store_ratings",
-        {"store_id": store_id},
-    )
+    await asyncio.to_thread(db_delete, 'store_ratings', {'store_id': store_id})
 
-    db_delete(
-        "stores",
-        {"id": store_id},
-    )
+    await asyncio.to_thread(db_delete, 'stores', {'id': store_id})
 
-    set_role(
-        query.from_user.id,
-        "buyer",
-    )
+    await asyncio.to_thread(set_role, query.from_user.id, 'buyer')
 
     await query.edit_message_text(
         "🗑️ Магазин удалён.",
@@ -3436,11 +3060,9 @@ async def delete_store(
     )
 
     await safe_query_answer(query)
-
-
-# ============================================================
-# PRODUCTS
-# ============================================================
+# VexMart module extension. Shared names are injected by bot.py after imports.
+from bot import *
+import bot as _bot
 
 async def show_product(
     update,
@@ -3449,7 +3071,7 @@ async def show_product(
 ):
     query = update.callback_query
 
-    product = get_product(product_id)
+    product = await asyncio.to_thread(get_product, product_id)
 
     if not product:
         await safe_query_answer(
@@ -3460,12 +3082,7 @@ async def show_product(
 
     title = product_title(product)
 
-    reviews = db_select(
-        "product_reviews",
-        filters_dict={
-            "product_id": product_id,
-        },
-    )
+    reviews = await asyncio.to_thread(db_select, 'product_reviews', filters_dict={'product_id': product_id})
 
     if reviews:
         average = sum(
@@ -3482,7 +3099,7 @@ async def show_product(
             "⭐ Пока нет оценок"
         )
 
-    category = category_name(product)
+    category = await asyncio.to_thread(category_name, product)
     category_text = f"🗂 Категория: {category}\n" if category else ""
 
     text = (
@@ -3501,11 +3118,7 @@ async def show_product(
 
     buttons = []
 
-    favorite_rows = db_select(
-        "favorites",
-        filters_dict={"user_id": query.from_user.id, "product_id": product_id},
-        limit=1,
-    )
+    favorite_rows = await asyncio.to_thread(db_select, 'favorites', filters_dict={'user_id': query.from_user.id, 'product_id': product_id}, limit=1)
     favorite_label = "❤️ Убрать из избранного" if favorite_rows else "🤍 В избранное"
     buttons.append(
         [
@@ -3567,11 +3180,6 @@ async def show_product(
 
     await safe_query_answer(query)
 
-
-# ============================================================
-# PRODUCT REVIEW
-# ============================================================
-
 async def review_product_menu(
     update,
     context,
@@ -3579,7 +3187,7 @@ async def review_product_menu(
 ):
     query = update.callback_query
 
-    product = get_product(product_id)
+    product = await asyncio.to_thread(get_product, product_id)
 
     if not product:
         await safe_query_answer(
@@ -3590,14 +3198,7 @@ async def review_product_menu(
 
     user_id = query.from_user.id
 
-    orders = db_select(
-        "orders",
-        filters_dict={
-            "buyer_id": user_id,
-            "product_id": product_id,
-            "status": "completed",
-        },
-    )
+    orders = await asyncio.to_thread(db_select, 'orders', filters_dict={'buyer_id': user_id, 'product_id': product_id, 'status': 'completed'})
 
     if not orders:
         await safe_query_answer(
@@ -3657,7 +3258,6 @@ async def review_product_menu(
 
     await safe_query_answer(query)
 
-
 async def set_product_rating(
     update,
     context,
@@ -3667,15 +3267,7 @@ async def set_product_rating(
     query = update.callback_query
     user_id = query.from_user.id
 
-    orders = db_select(
-        "orders",
-        filters_dict={
-            "buyer_id": user_id,
-            "product_id": product_id,
-            "status": "completed",
-        },
-        limit=1,
-    )
+    orders = await asyncio.to_thread(db_select, 'orders', filters_dict={'buyer_id': user_id, 'product_id': product_id, 'status': 'completed'}, limit=1)
 
     if not orders:
         await safe_query_answer(
@@ -3685,43 +3277,15 @@ async def set_product_rating(
         )
         return
 
-    existing = db_select(
-        "product_reviews",
-        filters_dict={
-            "product_id": product_id,
-            "user_id": user_id,
-        },
-        limit=1,
-    )
+    existing = await asyncio.to_thread(db_select, 'product_reviews', filters_dict={'product_id': product_id, 'user_id': user_id}, limit=1)
 
     if existing:
-        db_update(
-            "product_reviews",
-            {
-                "rating": rating,
-                "updated_at":
-                    datetime.now(
-                        timezone.utc
-                    ).isoformat(),
-            },
-            {
-                "id": existing[0]["id"],
-            },
-        )
+        await asyncio.to_thread(db_update, 'product_reviews', {'rating': rating, 'updated_at': datetime.now(timezone.utc).isoformat()}, {'id': existing[0]['id']})
 
         message = "⭐ Оценка обновлена!"
 
     else:
-        db_insert(
-            "product_reviews",
-            {
-                "product_id": product_id,
-                "user_id": user_id,
-                "order_id": orders[0]["id"],
-                "rating": rating,
-                "review": None,
-            },
-        )
+        await asyncio.to_thread(db_insert, 'product_reviews', {'product_id': product_id, 'user_id': user_id, 'order_id': orders[0]['id'], 'rating': rating, 'review': None})
 
         await add_xp(
             context.bot,
@@ -3749,7 +3313,6 @@ async def set_product_rating(
         product_id,
     )
 
-
 async def write_review(
     update,
     context,
@@ -3759,15 +3322,7 @@ async def write_review(
 
     user_id = query.from_user.id
 
-    orders = db_select(
-        "orders",
-        filters_dict={
-            "buyer_id": user_id,
-            "product_id": product_id,
-            "status": "completed",
-        },
-        limit=1,
-    )
+    orders = await asyncio.to_thread(db_select, 'orders', filters_dict={'buyer_id': user_id, 'product_id': product_id, 'status': 'completed'}, limit=1)
 
     if not orders:
         await safe_query_answer(
@@ -3789,7 +3344,6 @@ async def write_review(
     )
 
     await safe_query_answer(query)
-
 
 async def process_review(
     update,
@@ -3817,42 +3371,12 @@ async def process_review(
 
     user_id = update.effective_user.id
 
-    existing = db_select(
-        "product_reviews",
-        filters_dict={
-            "product_id": data["product_id"],
-            "user_id": user_id,
-        },
-        limit=1,
-    )
+    existing = await asyncio.to_thread(db_select, 'product_reviews', filters_dict={'product_id': data['product_id'], 'user_id': user_id}, limit=1)
 
     if existing:
-        db_update(
-            "product_reviews",
-            {
-                "review": review_text,
-                "updated_at":
-                    datetime.now(
-                        timezone.utc
-                    ).isoformat(),
-            },
-            {
-                "id": existing[0]["id"],
-            },
-        )
+        await asyncio.to_thread(db_update, 'product_reviews', {'review': review_text, 'updated_at': datetime.now(timezone.utc).isoformat()}, {'id': existing[0]['id']})
     else:
-        db_insert(
-            "product_reviews",
-            {
-                "product_id":
-                    data["product_id"],
-                "user_id": user_id,
-                "order_id":
-                    data["order_id"],
-                "rating": 5,
-                "review": review_text,
-            },
-        )
+        await asyncio.to_thread(db_insert, 'product_reviews', {'product_id': data['product_id'], 'user_id': user_id, 'order_id': data['order_id'], 'rating': 5, 'review': review_text})
 
         await add_xp(
             context.bot,
@@ -3876,11 +3400,6 @@ async def process_review(
 
     return True
 
-
-# ============================================================
-# PRODUCT EDIT
-# ============================================================
-
 async def edit_product_menu(
     update,
     context,
@@ -3888,7 +3407,7 @@ async def edit_product_menu(
 ):
     query = update.callback_query
 
-    product = get_product(product_id)
+    product = await asyncio.to_thread(get_product, product_id)
 
     if not product:
         await safe_query_answer(
@@ -3899,10 +3418,7 @@ async def edit_product_menu(
 
     store_id = product.get("store_id")
 
-    if not is_store_member(
-        query.from_user.id,
-        store_id,
-    ):
+    if not await asyncio.to_thread(is_store_member, query.from_user.id, store_id):
         await safe_query_answer(
             query,
             "Нет доступа.",
@@ -3967,7 +3483,7 @@ async def edit_product_menu(
         f"📦 {product.get('name')}\n"
         f"💰 {product.get('price', 0)} VXC\n"
         f"💸 Кэшбэк: {product.get('cashback', 0)} VXC\n"
-        f"🗂 Категория: {category_name(product) or 'нет'}\n\n"
+        f"🗂 Категория: {await asyncio.to_thread(category_name, product) or 'нет'}\n\n"
         "Что изменить?",
         reply_markup=InlineKeyboardMarkup(
             keyboard
@@ -3975,7 +3491,6 @@ async def edit_product_menu(
     )
 
     await safe_query_answer(query)
-
 
 async def edit_product_field(
     update,
@@ -3985,7 +3500,7 @@ async def edit_product_field(
 ):
     query = update.callback_query
 
-    product = get_product(product_id)
+    product = await asyncio.to_thread(get_product, product_id)
 
     if not product:
         await safe_query_answer(
@@ -3994,10 +3509,7 @@ async def edit_product_field(
         )
         return
 
-    if not is_store_member(
-        query.from_user.id,
-        product.get("store_id"),
-    ):
+    if not await asyncio.to_thread(is_store_member, query.from_user.id, product.get('store_id')):
         await safe_query_answer(
             query,
             "Нет доступа.",
@@ -4025,7 +3537,6 @@ async def edit_product_field(
 
     await safe_query_answer(query)
 
-
 async def process_product_edit(
     update,
     context,
@@ -4049,7 +3560,7 @@ async def process_product_edit(
         await update.message.reply_text("ℹ️ Учёт остатков отключён.")
         return True
 
-    product = get_product(product_id)
+    product = await asyncio.to_thread(get_product, product_id)
 
     if not product:
         await update.message.reply_text(
@@ -4057,10 +3568,7 @@ async def process_product_edit(
         )
         return True
 
-    if not is_store_member(
-        update.effective_user.id,
-        product.get("store_id"),
-    ):
+    if not await asyncio.to_thread(is_store_member, update.effective_user.id, product.get('store_id')):
         await update.message.reply_text(
             "❌ Нет доступа."
         )
@@ -4094,11 +3602,7 @@ async def process_product_edit(
         )
         return True
 
-    db_update(
-        "products",
-        {field: value},
-        {"id": product_id},
-    )
+    await asyncio.to_thread(db_update, 'products', {field: value}, {'id': product_id})
 
     await update.message.reply_text(
         "✅ Товар обновлён!",
@@ -4109,11 +3613,6 @@ async def process_product_edit(
 
     return True
 
-
-# ============================================================
-# PRODUCT DELETE
-# ============================================================
-
 async def delete_product_confirm(
     update,
     context,
@@ -4121,7 +3620,7 @@ async def delete_product_confirm(
 ):
     query = update.callback_query
 
-    product = get_product(product_id)
+    product = await asyncio.to_thread(get_product, product_id)
 
     if not product:
         await safe_query_answer(
@@ -4130,10 +3629,7 @@ async def delete_product_confirm(
         )
         return
 
-    if not is_store_member(
-        query.from_user.id,
-        product.get("store_id"),
-    ):
+    if not await asyncio.to_thread(is_store_member, query.from_user.id, product.get('store_id')):
         await safe_query_answer(
             query,
             "Нет доступа.",
@@ -4166,7 +3662,6 @@ async def delete_product_confirm(
 
     await safe_query_answer(query)
 
-
 async def delete_product(
     update,
     context,
@@ -4174,7 +3669,7 @@ async def delete_product(
 ):
     query = update.callback_query
 
-    product = get_product(product_id)
+    product = await asyncio.to_thread(get_product, product_id)
 
     if not product:
         await safe_query_answer(
@@ -4183,30 +3678,18 @@ async def delete_product(
         )
         return
 
-    if not is_store_member(
-        query.from_user.id,
-        product.get("store_id"),
-    ):
+    if not await asyncio.to_thread(is_store_member, query.from_user.id, product.get('store_id')):
         await safe_query_answer(
             query,
             "Нет доступа.",
         )
         return
 
-    db_delete(
-        "cart",
-        {"product_id": product_id},
-    )
+    await asyncio.to_thread(db_delete, 'cart', {'product_id': product_id})
 
-    db_delete(
-        "product_reviews",
-        {"product_id": product_id},
-    )
+    await asyncio.to_thread(db_delete, 'product_reviews', {'product_id': product_id})
 
-    db_delete(
-        "products",
-        {"id": product_id},
-    )
+    await asyncio.to_thread(db_delete, 'products', {'id': product_id})
 
     await query.edit_message_text(
         "🗑️ Товар удалён.",
@@ -4217,11 +3700,6 @@ async def delete_product(
 
     await safe_query_answer(query)
 
-
-# ============================================================
-# CART
-# ============================================================
-
 async def add_to_cart(
     update,
     context,
@@ -4230,7 +3708,7 @@ async def add_to_cart(
     query = update.callback_query
     user_id = query.from_user.id
 
-    product = get_product(product_id)
+    product = await asyncio.to_thread(get_product, product_id)
 
     if not product:
         await safe_query_answer(
@@ -4239,43 +3717,18 @@ async def add_to_cart(
         )
         return
 
-    existing = db_select(
-        "cart",
-        filters_dict={
-            "user_id": user_id,
-            "product_id": product_id,
-        },
-        limit=1,
-    )
+    existing = await asyncio.to_thread(db_select, 'cart', filters_dict={'user_id': user_id, 'product_id': product_id}, limit=1)
 
     if existing:
-        db_update(
-            "cart",
-            {
-                "quantity":
-                    existing[0].get(
-                        "quantity",
-                        1,
-                    ) + 1
-            },
-            {"id": existing[0]["id"]},
-        )
+        await asyncio.to_thread(db_update, 'cart', {'quantity': existing[0].get('quantity', 1) + 1}, {'id': existing[0]['id']})
 
     else:
-        db_insert(
-            "cart",
-            {
-                "user_id": user_id,
-                "product_id": product_id,
-                "quantity": 1,
-            },
-        )
+        await asyncio.to_thread(db_insert, 'cart', {'user_id': user_id, 'product_id': product_id, 'quantity': 1})
 
     await safe_query_answer(
         query,
         "✅ Добавлено в корзину!",
     )
-
 
 async def show_cart(
     update,
@@ -4285,10 +3738,7 @@ async def show_cart(
     query = update.callback_query
     user_id = query.from_user.id
 
-    rows = db_select(
-        "cart",
-        filters_dict={"user_id": user_id},
-    )
+    rows = await asyncio.to_thread(db_select, 'cart', filters_dict={'user_id': user_id})
 
     if not rows:
         await query.edit_message_text(
@@ -4312,9 +3762,7 @@ async def show_cart(
     text = "🛒 Корзина:\n\n"
 
     for row in rows:
-        product = get_product(
-            row.get("product_id")
-        )
+        product = await asyncio.to_thread(get_product, row.get('product_id'))
 
         if not product:
             continue
@@ -4371,20 +3819,13 @@ async def show_cart(
     if acknowledge:
         await safe_query_answer(query)
 
-
 async def clear_cart(
     update,
     context,
 ):
     query = update.callback_query
 
-    db_delete(
-        "cart",
-        {
-            "user_id":
-                query.from_user.id,
-        },
-    )
+    await asyncio.to_thread(db_delete, 'cart', {'user_id': query.from_user.id})
 
     await safe_query_answer(
         query,
@@ -4397,21 +3838,16 @@ async def clear_cart(
         acknowledge=False,
     )
 
-
-# ============================================================
-# BUY PRODUCT
-# ============================================================
-
 async def notify_order_sellers(bot, order_ids):
     for order_id in order_ids:
-        rows = db_select("orders", filters_dict={"id": int(order_id)}, limit=1)
+        rows = await asyncio.to_thread(db_select, 'orders', filters_dict={'id': int(order_id)}, limit=1)
         if not rows:
             continue
         order = rows[0]
         if order.get("status") != "pending" or not order.get("store_id"):
             continue
 
-        items = get_order_items(order.get("id"))
+        items = await asyncio.to_thread(get_order_items, order.get('id'))
         if items:
             item_text = "\n".join(
                 f"• {item.get('product_name') or 'Товар'} ×{item.get('quantity', 1)} — {item.get('total_price', 0)} VXC"
@@ -4422,7 +3858,7 @@ async def notify_order_sellers(bot, order_ids):
                 f"• {order.get('product_name') or 'Товар'} ×{order.get('quantity', 1)}"
             )
 
-        buyer = get_user(order.get("buyer_id") or order.get("user_id"))
+        buyer = await asyncio.to_thread(get_user, order.get('buyer_id') or order.get('user_id'))
         buyer_name = (buyer or {}).get("first_name") or (buyer or {}).get("username") or "Покупатель"
         message = (
             "🛒 Новый заказ!\n\n"
@@ -4431,9 +3867,8 @@ async def notify_order_sellers(bot, order_ids):
             f"👤 Покупатель: {buyer_name}\n"
             f"🧾 Заказ: #{order.get('id')}"
         )
-        for member_id in get_store_member_ids(order.get("store_id")):
+        for member_id in await asyncio.to_thread(get_store_member_ids, order.get('store_id')):
             await notify_user(bot, member_id, message)
-
 
 def get_order_items(order_id):
     """Возвращает позиции заказа; старые заказы поддерживаются через fallback."""
@@ -4443,7 +3878,6 @@ def get_order_items(order_id):
         order_by="id",
         ascending=True,
     )
-
 
 def order_items_text(order, bullet="• "):
     items = get_order_items(order.get("id"))
@@ -4456,7 +3890,6 @@ def order_items_text(order, bullet="• "):
         f"{bullet}{order.get('product_name') or 'Товар'} ×{order.get('quantity', 1)}"
         f" — {order.get('total_price', 0)} VXC"
     )
-
 
 def build_order_receipt(order):
     store = get_store(order.get("store_id")) if order.get("store_id") else None
@@ -4497,19 +3930,14 @@ def build_order_receipt(order):
         "Спасибо за покупку в VexMart!"
     )
 
-
 async def buy_product(update, context, product_id):
     query = update.callback_query
     user_id = query.from_user.id
-    product = get_product(product_id)
+    product = await asyncio.to_thread(get_product, product_id)
     if not product:
         await safe_query_answer(query, "Товар не найден.")
         return
-    result = db_rpc("checkout_vxc", {
-        "p_buyer_id": user_id,
-        "p_product_items": [{"product_id": int(product_id), "quantity": 1}],
-        "p_clear_cart": False,
-    })
+    result = await asyncio.to_thread(db_rpc, 'checkout_vxc', {'p_buyer_id': user_id, 'p_product_items': [{'product_id': int(product_id), 'quantity': 1}], 'p_clear_cart': False})
     if isinstance(result, list):
         result = result[0] if result else None
     if not isinstance(result, dict):
@@ -4519,7 +3947,7 @@ async def buy_product(update, context, product_id):
     await award_achievement(context.bot, user_id, "first_purchase")
     await notify_order_sellers(context.bot, order_ids)
     await safe_query_answer(query, "✅ Покупка оформлена!")
-    status_text = "Заказ передан продавцу." if product.get("store_id") and store_is_open(get_store(product.get("store_id"))) else "Заказ сохранён в очереди магазина."
+    status_text = "Заказ передан продавцу." if product.get("store_id") and store_is_open(await asyncio.to_thread(get_store, product.get('store_id'))) else "Заказ сохранён в очереди магазина."
     await query.edit_message_text(
         "✅ Заказ оформлен!\n\n"
         f"📦 {product.get('name')}\n"
@@ -4532,21 +3960,16 @@ async def buy_product(update, context, product_id):
         ]),
     )
 
-
 async def checkout_cart(update, context):
     query = update.callback_query
     user_id = query.from_user.id
-    cart_rows = db_select("cart", filters_dict={"user_id": user_id})
+    cart_rows = await asyncio.to_thread(db_select, 'cart', filters_dict={'user_id': user_id})
     if not cart_rows:
         await safe_query_answer(query, "Корзина пуста.", show_alert=True)
         await show_cart(update, context, acknowledge=False)
         return
 
-    result = db_rpc("checkout_vxc", {
-        "p_buyer_id": user_id,
-        "p_product_items": None,
-        "p_clear_cart": True,
-    })
+    result = await asyncio.to_thread(db_rpc, 'checkout_vxc', {'p_buyer_id': user_id, 'p_product_items': None, 'p_clear_cart': True})
     if isinstance(result, list):
         result = result[0] if result else None
     if not isinstance(result, dict):
@@ -4570,21 +3993,10 @@ async def checkout_cart(update, context):
         ]),
     )
 
-
-# ============================================================
-# BUYER ORDERS
-# ============================================================
-
 async def buyer_orders(update, context):
     query = update.callback_query
     user_id = query.from_user.id
-    orders = db_select(
-        "orders",
-        filters_dict={"buyer_id": user_id},
-        order_by="created_at",
-        ascending=False,
-        limit=20,
-    )
+    orders = await asyncio.to_thread(db_select, 'orders', filters_dict={'buyer_id': user_id}, order_by='created_at', ascending=False, limit=20)
     if not orders:
         await query.edit_message_text(
             "📦 У тебя пока нет заказов.",
@@ -4606,7 +4018,7 @@ async def buyer_orders(update, context):
     lines = ["📦 Мои заказы (последние 20):\n"]
     buttons = []
     for order in orders:
-        item_rows = get_order_items(order.get("id"))
+        item_rows = await asyncio.to_thread(get_order_items, order.get('id'))
         item_names = ", ".join(
             f"{item.get('product_name') or 'Товар'} ×{item.get('quantity', 1)}"
             for item in item_rows
@@ -4624,10 +4036,9 @@ async def buyer_orders(update, context):
     await query.edit_message_text("\n".join(lines)[:3900], reply_markup=InlineKeyboardMarkup(buttons))
     await safe_query_answer(query)
 
-
 async def buyer_order_details(update, context, order_id):
     query = update.callback_query
-    rows = db_select("orders", filters_dict={"id": order_id, "buyer_id": query.from_user.id}, limit=1)
+    rows = await asyncio.to_thread(db_select, 'orders', filters_dict={'id': order_id, 'buyer_id': query.from_user.id}, limit=1)
     if not rows:
         await safe_query_answer(query, "Заказ не найден.", show_alert=True)
         return
@@ -4635,7 +4046,7 @@ async def buyer_order_details(update, context, order_id):
     order = rows[0]
     status = order.get("status")
     if status in {"completed", "done"}:
-        text = build_order_receipt(order)
+        text = await asyncio.to_thread(build_order_receipt, order)
     else:
         status_names = {
             "pending": "⏳ Ожидает продавца",
@@ -4647,7 +4058,7 @@ async def buyer_order_details(update, context, order_id):
         }
         text = (
             f"📦 Заказ #{order_id}\n\n"
-            f"Состав заказа:\n{order_items_text(order)}\n\n"
+            f"Состав заказа:\n{await asyncio.to_thread(order_items_text, order)}\n\n"
             f"Сумма: {order.get('total_price', 0)} VXC\n"
             f"Статус: {status_names.get(status, status)}"
         )
@@ -4663,11 +4074,10 @@ async def buyer_order_details(update, context, order_id):
     await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(buttons))
     await safe_query_answer(query)
 
-
 async def buyer_cancel_order(update, context, order_id):
     query = update.callback_query
     buyer_id = query.from_user.id
-    rows = db_select("orders", filters_dict={"id": order_id, "buyer_id": buyer_id}, limit=1)
+    rows = await asyncio.to_thread(db_select, 'orders', filters_dict={'id': order_id, 'buyer_id': buyer_id}, limit=1)
     if not rows:
         await safe_query_answer(query, "Заказ не найден.", show_alert=True)
         return
@@ -4676,24 +4086,20 @@ async def buyer_cancel_order(update, context, order_id):
         await safe_query_answer(query, "Этот заказ уже нельзя отменить.", show_alert=True)
         return
 
-    result = rpc_result_dict(db_rpc("cancel_order", {
-        "p_order_id": order_id,
-        "p_buyer_id": buyer_id,
-    }))
+    result = rpc_result_dict(await asyncio.to_thread(db_rpc, 'cancel_order', {'p_order_id': order_id, 'p_buyer_id': buyer_id}))
     if not result:
         await safe_query_answer(query, "Не удалось отменить заказ. Возможно, он уже обработан.", show_alert=True)
         return
 
     await safe_query_answer(query, f"Заказ отменён. Возвращено {result.get('refunded', order.get('total_price', 0))} VXC.", show_alert=True)
-    for member_id in get_store_member_ids(order.get("store_id")):
+    for member_id in await asyncio.to_thread(get_store_member_ids, order.get('store_id')):
         await notify_user(context.bot, member_id, f"ℹ️ Покупатель отменил заказ #{order_id}.")
     await buyer_order_details(update, context, order_id)
-
 
 async def buyer_confirm_order(update, context, order_id):
     query = update.callback_query
     buyer_id = query.from_user.id
-    rows = db_select("orders", filters_dict={"id": order_id, "buyer_id": buyer_id}, limit=1)
+    rows = await asyncio.to_thread(db_select, 'orders', filters_dict={'id': order_id, 'buyer_id': buyer_id}, limit=1)
     if not rows:
         await safe_query_answer(query, "Заказ не найден.", show_alert=True)
         return
@@ -4702,15 +4108,12 @@ async def buyer_confirm_order(update, context, order_id):
         await safe_query_answer(query, "Продавец ещё не отметил заказ доставленным.", show_alert=True)
         return
 
-    result = rpc_result_dict(db_rpc("confirm_order_receipt", {
-        "p_order_id": order_id,
-        "p_buyer_id": buyer_id,
-    }))
+    result = rpc_result_dict(await asyncio.to_thread(db_rpc, 'confirm_order_receipt', {'p_order_id': order_id, 'p_buyer_id': buyer_id}))
     if not result:
         await safe_query_answer(query, "Не удалось подтвердить получение. Возможно, заказ уже обработан.", show_alert=True)
         return
 
-    increment_user_counter(buyer_id, "purchase_count", 1)
+    await asyncio.to_thread(increment_user_counter, buyer_id, 'purchase_count', 1)
     await add_xp(context.bot, buyer_id, XP_PURCHASE, "purchase")
     seller_id = order.get("seller_id")
     if seller_id:
@@ -4720,16 +4123,15 @@ async def buyer_confirm_order(update, context, order_id):
     await safe_query_answer(query, "🎉 Получение подтверждено!", show_alert=True)
     await buyer_order_details(update, context, order_id)
 
-
 async def repeat_order(update, context, order_id):
     query = update.callback_query
-    rows = db_select("orders", filters_dict={"id": order_id, "buyer_id": query.from_user.id}, limit=1)
+    rows = await asyncio.to_thread(db_select, 'orders', filters_dict={'id': order_id, 'buyer_id': query.from_user.id}, limit=1)
     if not rows or rows[0].get("status") not in {"completed", "done"}:
         await safe_query_answer(query, "Повторить можно только выполненный заказ.", show_alert=True)
         return
 
     order = rows[0]
-    items = get_order_items(order_id)
+    items = await asyncio.to_thread(get_order_items, order_id)
     if not items:
         items = [{
             "product_id": order.get("product_id"),
@@ -4739,17 +4141,17 @@ async def repeat_order(update, context, order_id):
 
     added = 0
     for item in items:
-        product = get_product(item.get("product_id")) if item.get("product_id") else None
+        product = await asyncio.to_thread(get_product, item.get('product_id')) if item.get("product_id") else None
         if not product:
             continue
         quantity = max(1, min(int(item.get("quantity", 1) or 1), 99))
-        existing = db_select("cart", filters_dict={"user_id": query.from_user.id, "product_id": product["id"]}, limit=1)
+        existing = await asyncio.to_thread(db_select, 'cart', filters_dict={'user_id': query.from_user.id, 'product_id': product['id']}, limit=1)
         if existing:
             old_quantity = int(existing[0].get("quantity", 0) or 0)
             new_quantity = min(99, old_quantity + quantity)
-            db_update("cart", {"quantity": new_quantity}, {"id": existing[0]["id"]})
+            await asyncio.to_thread(db_update, 'cart', {'quantity': new_quantity}, {'id': existing[0]['id']})
         else:
-            db_insert("cart", {"user_id": query.from_user.id, "product_id": product["id"], "quantity": quantity})
+            await asyncio.to_thread(db_insert, 'cart', {'user_id': query.from_user.id, 'product_id': product['id'], 'quantity': quantity})
         added += 1
 
     if not added:
@@ -4758,11 +4160,10 @@ async def repeat_order(update, context, order_id):
     await safe_query_answer(query, f"Добавлено товаров в корзину: {added}")
     await show_cart(update, context, acknowledge=False)
 
-
 async def seller_orders(update, context, acknowledge=True):
     query = update.callback_query
     user_id = query.from_user.id
-    stores = get_user_stores(user_id)
+    stores = await asyncio.to_thread(get_user_stores, user_id)
     store_ids = {store["id"] for store in stores}
 
     if not store_ids:
@@ -4774,7 +4175,7 @@ async def seller_orders(update, context, acknowledge=True):
             await safe_query_answer(query)
         return
 
-    all_orders = db_select("orders", order_by="created_at", ascending=False)
+    all_orders = await asyncio.to_thread(db_select, 'orders', order_by='created_at', ascending=False)
     orders = [order for order in all_orders if order.get("store_id") in store_ids]
     if not orders:
         await query.edit_message_text(
@@ -4798,7 +4199,7 @@ async def seller_orders(update, context, acknowledge=True):
     lines = ["🛒 Заказы магазина:\n"]
     buttons = []
     for order in orders:
-        item_rows = get_order_items(order.get("id"))
+        item_rows = await asyncio.to_thread(get_order_items, order.get('id'))
         names = ", ".join(
             f"{item.get('product_name') or 'Товар'} ×{item.get('quantity', 1)}"
             for item in item_rows
@@ -4817,22 +4218,21 @@ async def seller_orders(update, context, acknowledge=True):
     if acknowledge:
         await safe_query_answer(query)
 
-
 async def seller_order_details(update, context, order_id, acknowledge=True):
     query = update.callback_query
     user_id = query.from_user.id
-    orders = db_select("orders", filters_dict={"id": order_id}, limit=1)
+    orders = await asyncio.to_thread(db_select, 'orders', filters_dict={'id': order_id}, limit=1)
     if not orders:
         await safe_query_answer(query, "Заказ не найден.", show_alert=True)
         return
 
     order = orders[0]
     store_id = order.get("store_id")
-    if not store_id or not is_store_member(user_id, store_id):
+    if not store_id or not await asyncio.to_thread(is_store_member, user_id, store_id):
         await safe_query_answer(query, "Нет доступа.", show_alert=True)
         return
 
-    buyer = get_user(order.get("buyer_id") or order.get("user_id"))
+    buyer = await asyncio.to_thread(get_user, order.get('buyer_id') or order.get('user_id'))
     buyer_name = (buyer or {}).get("first_name") or (buyer or {}).get("username") or "Покупатель"
     status = order.get("status", "pending")
     status_names = {
@@ -4847,7 +4247,7 @@ async def seller_order_details(update, context, order_id, acknowledge=True):
     }
     text = (
         f"📦 Заказ #{order.get('id')}\n\n"
-        f"Состав заказа:\n{order_items_text(order)}\n\n"
+        f"Состав заказа:\n{await asyncio.to_thread(order_items_text, order)}\n\n"
         f"Сумма: {order.get('total_price', 0)} VXC\n"
         f"Покупатель: {buyer_name}\n"
         f"Статус: {status_names.get(status, status)}"
@@ -4869,31 +4269,27 @@ async def seller_order_details(update, context, order_id, acknowledge=True):
     if acknowledge:
         await safe_query_answer(query)
 
-
 async def accept_order(update, context, order_id):
     query = update.callback_query
     user_id = query.from_user.id
-    orders = db_select("orders", filters_dict={"id": order_id}, limit=1)
+    orders = await asyncio.to_thread(db_select, 'orders', filters_dict={'id': order_id}, limit=1)
     if not orders:
         await safe_query_answer(query, "Заказ не найден.", show_alert=True)
         return
     order = orders[0]
-    if not is_store_member(user_id, order.get("store_id")):
+    if not await asyncio.to_thread(is_store_member, user_id, order.get('store_id')):
         await safe_query_answer(query, "Нет доступа.", show_alert=True)
         return
     if order.get("status") != "pending":
         await safe_query_answer(query, "Заказ уже обработан.", show_alert=True)
         return
 
-    store = get_store(order.get("store_id"))
+    store = await asyncio.to_thread(get_store, order.get('store_id'))
     seller_id = order.get("seller_id") or (store or {}).get("owner_id")
     if not seller_id:
         await safe_query_answer(query, "Не удалось определить владельца магазина.", show_alert=True)
         return
-    result = rpc_result_dict(db_rpc("accept_order", {
-        "p_order_id": order_id,
-        "p_seller_id": seller_id,
-    }))
+    result = rpc_result_dict(await asyncio.to_thread(db_rpc, 'accept_order', {'p_order_id': order_id, 'p_seller_id': seller_id}))
     if not result:
         await safe_query_answer(query, "Не удалось принять заказ. Возможно, он уже обработан.", show_alert=True)
         return
@@ -4901,34 +4297,30 @@ async def accept_order(update, context, order_id):
     await safe_query_answer(query, "✅ Заказ принят!")
     await seller_order_details(update, context, order_id, acknowledge=False)
     buyer_id = order.get("buyer_id") or order.get("user_id")
-    await notify_user(context.bot, buyer_id, f"✅ Продавец принял твой заказ #{order_id}!\n\n{order_items_text(order)}")
-
+    await notify_user(context.bot, buyer_id, f"✅ Продавец принял твой заказ #{order_id}!\n\n{await asyncio.to_thread(order_items_text, order)}")
 
 async def cancel_order(update, context, order_id):
     """Отклонение продавцом с атомарным возвратом VXC в SQL."""
     query = update.callback_query
     user_id = query.from_user.id
-    orders = db_select("orders", filters_dict={"id": order_id}, limit=1)
+    orders = await asyncio.to_thread(db_select, 'orders', filters_dict={'id': order_id}, limit=1)
     if not orders:
         await safe_query_answer(query, "Заказ не найден.", show_alert=True)
         return
     order = orders[0]
-    if not is_store_member(user_id, order.get("store_id")):
+    if not await asyncio.to_thread(is_store_member, user_id, order.get('store_id')):
         await safe_query_answer(query, "Нет доступа.", show_alert=True)
         return
     if order.get("status") != "pending":
         await safe_query_answer(query, "Можно отклонить только ожидающий заказ.", show_alert=True)
         return
 
-    store = get_store(order.get("store_id"))
+    store = await asyncio.to_thread(get_store, order.get('store_id'))
     seller_id = order.get("seller_id") or (store or {}).get("owner_id")
     if not seller_id:
         await safe_query_answer(query, "Не удалось определить владельца магазина.", show_alert=True)
         return
-    result = rpc_result_dict(db_rpc("reject_order", {
-        "p_order_id": order_id,
-        "p_seller_id": seller_id,
-    }))
+    result = rpc_result_dict(await asyncio.to_thread(db_rpc, 'reject_order', {'p_order_id': order_id, 'p_seller_id': seller_id}))
     if not result:
         await safe_query_answer(query, "Не удалось отклонить заказ. Возможно, он уже обработан.", show_alert=True)
         return
@@ -4939,37 +4331,33 @@ async def cancel_order(update, context, order_id):
         buyer_id,
         f"❌ Твой заказ #{order_id} отклонён продавцом.\n"
         f"💰 Возвращено: {result.get('refunded', order.get('total_price', 0))} VXC\n\n"
-        f"{order_items_text(order)}",
+        f"{await asyncio.to_thread(order_items_text, order)}",
     )
     await safe_query_answer(query, "❌ Заказ отклонён, VXC возвращены.")
     await seller_orders(update, context, acknowledge=False)
-
 
 async def complete_order(update, context, order_id):
     """Старое имя callback сохранено; теперь действие только отмечает доставку."""
     query = update.callback_query
     user_id = query.from_user.id
-    orders = db_select("orders", filters_dict={"id": order_id}, limit=1)
+    orders = await asyncio.to_thread(db_select, 'orders', filters_dict={'id': order_id}, limit=1)
     if not orders:
         await safe_query_answer(query, "Заказ не найден.", show_alert=True)
         return
     order = orders[0]
-    if not is_store_member(user_id, order.get("store_id")):
+    if not await asyncio.to_thread(is_store_member, user_id, order.get('store_id')):
         await safe_query_answer(query, "Нет доступа.", show_alert=True)
         return
     if order.get("status") != "accepted":
         await safe_query_answer(query, "Сначала продавец должен принять заказ.", show_alert=True)
         return
 
-    store = get_store(order.get("store_id"))
+    store = await asyncio.to_thread(get_store, order.get('store_id'))
     seller_id = order.get("seller_id") or (store or {}).get("owner_id")
     if not seller_id:
         await safe_query_answer(query, "Не удалось определить владельца магазина.", show_alert=True)
         return
-    result = rpc_result_dict(db_rpc("mark_order_delivered", {
-        "p_order_id": order_id,
-        "p_seller_id": seller_id,
-    }))
+    result = rpc_result_dict(await asyncio.to_thread(db_rpc, 'mark_order_delivered', {'p_order_id': order_id, 'p_seller_id': seller_id}))
     if not result:
         await safe_query_answer(query, "Не удалось отметить доставку. Возможно, заказ уже обработан.", show_alert=True)
         return
@@ -4980,11 +4368,10 @@ async def complete_order(update, context, order_id):
         buyer_id,
         f"📬 Продавец отметил заказ #{order_id} доставленным.\n\n"
         f"Проверь заказ и подтверди получение в разделе «Мои заказы».\n"
-        f"{order_items_text(order)}",
+        f"{await asyncio.to_thread(order_items_text, order)}",
     )
     await safe_query_answer(query, "📬 Доставка отмечена. Ждём подтверждения покупателя.")
     await seller_order_details(update, context, order_id, acknowledge=False)
-
 
 async def my_store(
     update,
@@ -4993,10 +4380,10 @@ async def my_store(
     query = update.callback_query
     user_id = query.from_user.id
 
-    store = get_owned_store(user_id)
+    store = await asyncio.to_thread(get_owned_store, user_id)
 
     if not store:
-        store = get_user_store(user_id)
+        store = await asyncio.to_thread(get_user_store, user_id)
 
     if not store:
         await query.edit_message_text(
@@ -5017,13 +4404,9 @@ async def my_store(
     store_id = store["id"]
     owner = store.get("owner_id") == user_id
 
-    members = get_store_member_ids(
-        store_id
-    )
+    members = await asyncio.to_thread(get_store_member_ids, store_id)
 
-    rating, count = get_store_rating(
-        store_id
-    )
+    rating, count = await asyncio.to_thread(get_store_rating, store_id)
 
     rating_text = (
         f"⭐ {rating:.1f}/5 ({count})"
@@ -5130,7 +4513,9 @@ async def my_store(
     )
 
     await safe_query_answer(query)
-
+# VexMart module extension. Shared names are injected by bot.py after imports.
+from bot import *
+import bot as _bot
 
 async def store_sellers(
     update,
@@ -5139,7 +4524,7 @@ async def store_sellers(
 ):
     query = update.callback_query
 
-    store = get_store(store_id)
+    store = await asyncio.to_thread(get_store, store_id)
 
     if not store:
         await safe_query_answer(
@@ -5148,10 +4533,7 @@ async def store_sellers(
         )
         return
 
-    if not is_store_member(
-        query.from_user.id,
-        store_id,
-    ):
+    if not await asyncio.to_thread(is_store_member, query.from_user.id, store_id):
         await safe_query_answer(
             query,
             "Нет доступа.",
@@ -5163,10 +4545,8 @@ async def store_sellers(
         f"«{store.get('name')}»:\n\n"
     )
 
-    for member_id in get_store_member_ids(
-        store_id
-    ):
-        member = get_user(member_id)
+    for member_id in await asyncio.to_thread(get_store_member_ids, store_id):
+        member = await asyncio.to_thread(get_user, member_id)
 
         if not member:
             continue
@@ -5208,19 +4588,14 @@ async def store_sellers(
 
     await safe_query_answer(query)
 
-
-# ============================================================
-# STORE STATS
-# ============================================================
-
 async def store_stats(update, context):
     query = update.callback_query
-    stores = get_user_stores(query.from_user.id)
+    stores = await asyncio.to_thread(get_user_stores, query.from_user.id)
     if not stores:
         await safe_query_answer(query, "У тебя нет магазина.", show_alert=True)
         return
     store_ids = {int(store["id"]) for store in stores}
-    all_orders = db_select("orders", order_by="created_at", ascending=False)
+    all_orders = await asyncio.to_thread(db_select, 'orders', order_by='created_at', ascending=False)
     orders = [order for order in all_orders if order.get("store_id") in store_ids]
     completed = [order for order in orders if order.get("status") == "completed"]
     waiting = [order for order in orders if order.get("status") in {"pending", "queued", "accepted"}]
@@ -5253,11 +4628,6 @@ async def store_stats(update, context):
     )
     await safe_query_answer(query)
 
-
-# ============================================================
-# TASKS
-# ============================================================
-
 async def show_tasks(
     update,
     context,
@@ -5265,10 +4635,7 @@ async def show_tasks(
     query = update.callback_query
     user_id = query.from_user.id
 
-    tasks = db_select(
-        "tasks",
-        filters_dict={"user_id": user_id},
-    )
+    tasks = await asyncio.to_thread(db_select, 'tasks', filters_dict={'user_id': user_id})
 
     if not tasks:
         default_tasks = [
@@ -5279,30 +4646,15 @@ async def show_tasks(
         ]
 
         for task_name, reward in default_tasks:
-            db_insert(
-                "tasks",
-                {
-                    "user_id": user_id,
-                    "task": task_name,
-                    "reward": reward,
-                    "completed": False,
-                },
-            )
+            await asyncio.to_thread(db_insert, 'tasks', {'user_id': user_id, 'task': task_name, 'reward': reward, 'completed': False})
 
-        tasks = db_select(
-            "tasks",
-            filters_dict={"user_id": user_id},
-        )
+        tasks = await asyncio.to_thread(db_select, 'tasks', filters_dict={'user_id': user_id})
 
     # Миграция старого задания 0.43, которое нельзя было проверить
     # по данным сервера. Теперь оно становится проверяемым.
     for task in tasks:
         if str(task.get("task", "")).strip().lower() == "посмотреть товар":
-            db_update(
-                "tasks",
-                {"task": "Совершить покупку"},
-                {"id": task.get("id")},
-            )
+            await asyncio.to_thread(db_update, 'tasks', {'task': 'Совершить покупку'}, {'id': task.get('id')})
             task["task"] = "Совершить покупку"
 
     text = "📋 Задания:\n\n"
@@ -5337,14 +4689,13 @@ async def show_tasks(
     )
     await safe_query_answer(query)
 
-
 async def create_store_start(update, context):
     query = update.callback_query
     user_id = query.from_user.id
-    existing = get_owned_store(user_id)
+    existing = await asyncio.to_thread(get_owned_store, user_id)
 
     if existing:
-        set_role(user_id, "seller")
+        await asyncio.to_thread(set_role, user_id, 'seller')
         await query.edit_message_text(
             "🏪 У тебя уже есть магазин.",
             reply_markup=seller_menu(user_id),
@@ -5358,7 +4709,6 @@ async def create_store_start(update, context):
         "Напиши название магазина:"
     )
     await safe_query_answer(query)
-
 
 async def process_create_store(update, context):
     if not context.user_data.get("creating_store"):
@@ -5374,15 +4724,7 @@ async def process_create_store(update, context):
         )
         return True
 
-    created = db_insert(
-        "stores",
-        {
-            "owner_id": user_id,
-            "name": name[:100],
-            "description": "",
-            "status": "open",
-        },
-    )
+    created = await asyncio.to_thread(db_insert, 'stores', {'owner_id': user_id, 'name': name[:100], 'description': '', 'status': 'open'})
 
     if not created:
         await update.message.reply_text(
@@ -5390,7 +4732,7 @@ async def process_create_store(update, context):
         )
         return True
 
-    set_role(user_id, "seller")
+    await asyncio.to_thread(set_role, user_id, 'seller')
     await add_xp(
         context.bot,
         user_id,
@@ -5409,7 +4751,6 @@ async def process_create_store(update, context):
     )
     return True
 
-
 async def become_seller(
     update,
     context,
@@ -5418,13 +4759,10 @@ async def become_seller(
 
     user_id = query.from_user.id
 
-    stores = get_user_stores(user_id)
+    stores = await asyncio.to_thread(get_user_stores, user_id)
 
     if stores:
-        set_role(
-            user_id,
-            "seller",
-        )
+        await asyncio.to_thread(set_role, user_id, 'seller')
 
         await query.edit_message_text(
             "💼 Ты уже являешься продавцом.\n\n"
@@ -5463,17 +4801,13 @@ async def become_seller(
 
     await safe_query_answer(query)
 
-
 async def switch_buyer(
     update,
     context,
 ):
     query = update.callback_query
 
-    set_role(
-        query.from_user.id,
-        "buyer",
-    )
+    await asyncio.to_thread(set_role, query.from_user.id, 'buyer')
 
     await query.edit_message_text(
         "🛍 Ты переключён в режим покупателя.",
@@ -5484,7 +4818,6 @@ async def switch_buyer(
 
     await safe_query_answer(query)
 
-
 async def show_seller_menu(
     update,
     context,
@@ -5493,12 +4826,10 @@ async def show_seller_menu(
 
     user_id = query.from_user.id
 
-    user = get_user(user_id)
+    user = await asyncio.to_thread(get_user, user_id)
 
     if not user:
-        user = ensure_user(
-            query.from_user
-        )
+        user = await asyncio.to_thread(ensure_user, query.from_user)
 
     await query.edit_message_text(
         "💼 Меню продавца",
@@ -5509,11 +4840,6 @@ async def show_seller_menu(
 
     await safe_query_answer(query)
 
-
-# ============================================================
-# MY PRODUCTS
-# ============================================================
-
 async def my_products(
     update,
     context,
@@ -5522,7 +4848,7 @@ async def my_products(
 
     user_id = query.from_user.id
 
-    stores = get_user_stores(user_id)
+    stores = await asyncio.to_thread(get_user_stores, user_id)
 
     if not stores:
         await query.edit_message_text(
@@ -5545,7 +4871,7 @@ async def my_products(
         for store in stores
     }
 
-    products = db_select("products")
+    products = await asyncio.to_thread(db_select, 'products')
 
     products = [
         p
@@ -5577,7 +4903,7 @@ async def my_products(
         text += (
             f"{product_title(product)}\n"
             f"💰 {product.get('price', 0)} VXC\n"
-            f"🗂 Категория: {category_name(product) or 'нет'}\n\n"
+            f"🗂 Категория: {await asyncio.to_thread(category_name, product) or 'нет'}\n\n"
         )
 
         buttons.append(
@@ -5616,11 +4942,6 @@ async def my_products(
 
     await safe_query_answer(query)
 
-
-# ============================================================
-# NEARBY STORES
-# ============================================================
-
 async def nearby_stores(
     update,
     context,
@@ -5646,7 +4967,6 @@ async def nearby_stores(
 
     await safe_query_answer(query)
 
-
 async def receive_location(
     update,
     context,
@@ -5665,7 +4985,7 @@ async def receive_location(
     latitude = location.latitude
     longitude = location.longitude
 
-    stores = db_select("stores")
+    stores = await asyncio.to_thread(db_select, 'stores')
 
     nearby = []
 
@@ -5738,18 +5058,11 @@ async def receive_location(
         ),
     )
 
-
-# ============================================================
-# ADMIN
-# ============================================================
-
 def is_superadmin(user_id):
     return bool(SUPERADMIN_ID) and user_id == SUPERADMIN_ID
 
-
 def is_admin(user_id):
     return user_id in ADMIN_IDS or is_superadmin(user_id)
-
 
 async def salary_command(update, context):
     """Выдача зарплаты в VXC доступна только SUPERADMIN_ID."""
@@ -5783,7 +5096,7 @@ async def salary_command(update, context):
         await message.reply_text("❌ За одну выдачу можно начислить не больше 1 000 000 VXC.")
         return
 
-    users = db_select("users")
+    users = await asyncio.to_thread(db_select, 'users')
     target = None
 
     if target_text.startswith("@"):
@@ -5816,7 +5129,7 @@ async def salary_command(update, context):
         await message.reply_text("ℹ️ Зарплату можно выдавать другим пользователям, не самому себе.")
         return
 
-    if not add_balance(target["id"], amount):
+    if not await asyncio.to_thread(add_balance, target['id'], amount):
         await message.reply_text("⚠️ Не получилось начислить зарплату. Попробуй позже.")
         return
 
@@ -5833,14 +5146,13 @@ async def salary_command(update, context):
         f"💰 Новый баланс: {new_balance} VXC"
     )
 
-
 async def salary_menu(update, context):
     query = update.callback_query
     if not is_superadmin(query.from_user.id):
         await safe_query_answer(query, "Нет доступа.", show_alert=True)
         return
     admins = sorted((uid for uid in ADMIN_IDS if uid != SUPERADMIN_ID))
-    users = {int(u.get("id")): u for u in db_select("users") if u.get("id") is not None}
+    users = {int(u.get("id")): u for u in await asyncio.to_thread(db_select, 'users') if u.get("id") is not None}
     rows = []
     for uid in admins:
         user = users.get(uid, {})
@@ -5852,12 +5164,11 @@ async def salary_menu(update, context):
     await query.edit_message_text("💰 Зарплата\n\nВыбери обычного администратора:", reply_markup=InlineKeyboardMarkup(rows))
     await safe_query_answer(query)
 
-
 async def salary_history(update, context):
     q = update.callback_query
     if not is_superadmin(q.from_user.id):
         await safe_query_answer(q, "Нет доступа.", show_alert=True); return
-    rows = db_select("salary_payments", order_by="paid_at", limit=20)
+    rows = await asyncio.to_thread(db_select, 'salary_payments', order_by='paid_at', limit=20)
     lines = ["📜 Последние выплаты зарплаты:\n"]
     for r in rows:
         lines.append(f"• {r.get('amount')} VXC → {r.get('recipient_id')} · {str(r.get('paid_at') or '')[:16]}")
@@ -5865,12 +5176,11 @@ async def salary_history(update, context):
     await q.edit_message_text("\n".join(lines)[:3900], reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ К зарплате", callback_data="salary_menu")]]))
     await safe_query_answer(q)
 
-
 async def salary_plans(update, context):
     q = update.callback_query
     if not is_superadmin(q.from_user.id):
         await safe_query_answer(q, "Нет доступа.", show_alert=True); return
-    plans = db_select("salary_plans", order_by="created_at", limit=30)
+    plans = await asyncio.to_thread(db_select, 'salary_plans', order_by='created_at', limit=30)
     lines = ["🗓 Планы выплат:\n"]
     buttons = []
     for plan in plans:
@@ -5883,17 +5193,15 @@ async def salary_plans(update, context):
     await q.edit_message_text("\n".join(lines)[:3900], reply_markup=InlineKeyboardMarkup(buttons))
     await safe_query_answer(q)
 
-
 async def salary_toggle(update, context, plan_id):
     q = update.callback_query
     if not is_superadmin(q.from_user.id):
         await safe_query_answer(q, "Нет доступа.", show_alert=True); return
-    plans = db_select("salary_plans", filters_dict={"id": plan_id}, limit=1)
+    plans = await asyncio.to_thread(db_select, 'salary_plans', filters_dict={'id': plan_id}, limit=1)
     if not plans:
         await safe_query_answer(q, "План не найден.", show_alert=True); return
-    db_update("salary_plans", {"active": not bool(plans[0].get("active"))}, {"id": plan_id})
+    await asyncio.to_thread(db_update, 'salary_plans', {'active': not bool(plans[0].get('active'))}, {'id': plan_id})
     await salary_plans(update, context)
-
 
 async def salary_begin_amount(update, context, recipient_id):
     q = update.callback_query
@@ -5902,7 +5210,6 @@ async def salary_begin_amount(update, context, recipient_id):
     context.user_data["salary_draft"] = {"recipient_id": recipient_id}
     await q.edit_message_text("Введи сумму зарплаты в VXC (целое число от 1 до 1 000 000):", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Отмена", callback_data="salary_menu")]]))
     await safe_query_answer(q)
-
 
 async def process_salary_text(update, context):
     draft = context.user_data.get("salary_draft")
@@ -5954,7 +5261,7 @@ async def process_salary_text(update, context):
         now = datetime.now(timezone.utc)
         first = next_salary_due(period, schedule, now)
         record={"recipient_id":draft["recipient_id"],"created_by":update.effective_user.id,"amount":draft["amount"],"period":period,"schedule":schedule,"active":True,"next_run_at":first.isoformat()}
-        inserted=db_insert("salary_plans",record)
+        inserted=await asyncio.to_thread(db_insert, 'salary_plans', record)
         if not inserted:
             await update.message.reply_text("Не удалось сохранить план. Проверь, что SQL-миграция 0.48.0 выполнена в Supabase.")
         else:
@@ -5962,7 +5269,6 @@ async def process_salary_text(update, context):
         context.user_data.pop("salary_draft",None)
         return True
     return False
-
 
 def next_salary_due(period, schedule, after):
     from datetime import time as dtime
@@ -5996,12 +5302,11 @@ def next_salary_due(period, schedule, after):
     if not candidates: raise ValueError("No future salary date")
     return min(candidates)
 
-
 async def salary_scheduler(application):
     while True:
         try:
             now=datetime.now(timezone.utc)
-            due=db_select("salary_plans", filters_dict={"active":True}, limit=200)
+            due=await asyncio.to_thread(db_select, 'salary_plans', filters_dict={'active': True}, limit=200)
             for plan in due:
                 run_at=_parse_datetime(plan.get("next_run_at"))
                 if not run_at or run_at > now: continue
@@ -6015,10 +5320,8 @@ async def salary_scheduler(application):
         except Exception as e: print(f"[SALARY LOOP ERROR] {e}")
         await asyncio.sleep(30)
 
-
 async def start_salary_scheduler(application):
     application.bot_data["salary_task"] = asyncio.create_task(salary_scheduler(application))
-
 
 async def stop_salary_scheduler(application):
     task=application.bot_data.get("salary_task")
@@ -6026,7 +5329,6 @@ async def stop_salary_scheduler(application):
         task.cancel()
         try: await task
         except asyncio.CancelledError: pass
-
 
 async def admin_panel(
     update,
@@ -6041,11 +5343,11 @@ async def admin_panel(
         )
         return
 
-    users = db_select("users")
-    stores = db_select("stores")
-    products = db_select("products")
-    orders = db_select("orders")
-    categories = db_select("categories")
+    users = await asyncio.to_thread(db_select, 'users')
+    stores = await asyncio.to_thread(db_select, 'stores')
+    products = await asyncio.to_thread(db_select, 'products')
+    orders = await asyncio.to_thread(db_select, 'orders')
+    categories = await asyncio.to_thread(db_select, 'categories')
 
     open_stores = sum(
         1 for store in stores
@@ -6099,6 +5401,7 @@ async def admin_panel(
                 callback_data="admin_categories",
             )
         ],
+        [InlineKeyboardButton("🩺 Диагностика VexMart", callback_data="admin_diagnostics")],
         *([[InlineKeyboardButton("💰 Зарплата", callback_data="salary_menu")]] if is_superadmin(query.from_user.id) else []),
         [
             InlineKeyboardButton(
@@ -6127,7 +5430,6 @@ async def admin_panel(
     )
     await safe_query_answer(query)
 
-
 async def admin_stats(update, context):
     query = update.callback_query
 
@@ -6135,13 +5437,13 @@ async def admin_stats(update, context):
         await safe_query_answer(query, "Нет доступа.")
         return
 
-    users = db_select("users")
-    stores = db_select("stores")
-    products = db_select("products")
-    orders = db_select("orders")
-    reviews = db_select("product_reviews")
-    ratings = db_select("store_ratings")
-    visits = db_select("bot_visits")
+    users = await asyncio.to_thread(db_select, 'users')
+    stores = await asyncio.to_thread(db_select, 'stores')
+    products = await asyncio.to_thread(db_select, 'products')
+    orders = await asyncio.to_thread(db_select, 'orders')
+    reviews = await asyncio.to_thread(db_select, 'product_reviews')
+    ratings = await asyncio.to_thread(db_select, 'store_ratings')
+    visits = await asyncio.to_thread(db_select, 'bot_visits')
 
     completed = sum(
         1 for order in orders
@@ -6182,7 +5484,6 @@ async def admin_stats(update, context):
     )
     await safe_query_answer(query)
 
-
 async def admin_categories(update, context):
     query = update.callback_query
 
@@ -6190,8 +5491,8 @@ async def admin_categories(update, context):
         await safe_query_answer(query, "Нет доступа.")
         return
 
-    categories = get_categories()
-    products = db_select("products")
+    categories = await asyncio.to_thread(get_categories)
+    products = await asyncio.to_thread(db_select, 'products')
 
     lines = ["🗂 Категории\n"]
     for category in categories:
@@ -6218,8 +5519,6 @@ async def admin_categories(update, context):
     )
     await safe_query_answer(query)
 
-
-
 async def admin_users(
     update,
     context,
@@ -6235,12 +5534,7 @@ async def admin_users(
         )
         return
 
-    users = db_select(
-        "users",
-        order_by="id",
-        ascending=False,
-        limit=30,
-    )
+    users = await asyncio.to_thread(db_select, 'users', order_by='id', ascending=False, limit=30)
 
     text = "👥 Пользователи:\n\n"
 
@@ -6267,7 +5561,6 @@ async def admin_users(
 
     await safe_query_answer(query)
 
-
 async def admin_stores(
     update,
     context,
@@ -6283,18 +5576,12 @@ async def admin_stores(
         )
         return
 
-    stores = db_select(
-        "stores",
-        order_by="created_at",
-        ascending=False,
-    )
+    stores = await asyncio.to_thread(db_select, 'stores', order_by='created_at', ascending=False)
 
     text = "🏪 Магазины:\n\n"
 
     for store in stores:
-        members = get_store_member_ids(
-            store["id"]
-        )
+        members = await asyncio.to_thread(get_store_member_ids, store['id'])
 
         text += (
             f"#{store['id']} "
@@ -6319,7 +5606,6 @@ async def admin_stores(
 
     await safe_query_answer(query)
 
-
 async def admin_products(
     update,
     context,
@@ -6335,12 +5621,7 @@ async def admin_products(
         )
         return
 
-    products = db_select(
-        "products",
-        order_by="id",
-        ascending=False,
-        limit=50,
-    )
+    products = await asyncio.to_thread(db_select, 'products', order_by='id', ascending=False, limit=50)
 
     text = "📦 Товары:\n\n"
 
@@ -6366,7 +5647,6 @@ async def admin_products(
 
     await safe_query_answer(query)
 
-
 async def admin_orders(
     update,
     context,
@@ -6382,12 +5662,7 @@ async def admin_orders(
         )
         return
 
-    orders = db_select(
-        "orders",
-        order_by="created_at",
-        ascending=False,
-        limit=50,
-    )
+    orders = await asyncio.to_thread(db_select, 'orders', order_by='created_at', ascending=False, limit=50)
 
     text = "🛒 Заказы:\n\n"
 
@@ -6418,29 +5693,18 @@ async def admin_orders(
 
     await safe_query_answer(query)
 
-
-# ============================================================
-# BACK TO MENU
-# ============================================================
-
 async def back_menu(
     update,
     context,
 ):
     query = update.callback_query
 
-    user = get_user(
-        query.from_user.id
-    )
+    user = await asyncio.to_thread(get_user, query.from_user.id)
 
     if not user:
-        ensure_user(
-            query.from_user
-        )
+        await asyncio.to_thread(ensure_user, query.from_user)
 
-        user = get_user(
-            query.from_user.id
-        )
+        user = await asyncio.to_thread(get_user, query.from_user.id)
 
     if (
         user
@@ -6463,12 +5727,452 @@ async def back_menu(
 
     await safe_query_answer(query)
 
+async def api_auth_login(request):
+    if _auth_rate_limited(request, "login"):
+        return web.json_response(
+            {"ok": False, "error": "too_many_attempts"},
+            status=429,
+        )
 
-# ============================================================
-# CALLBACK ROUTER
-# ============================================================
+    data = await _read_json_object(request)
+    if not data:
+        return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
+    username = data.get("username")
+    password = data.get("password")
+    if not isinstance(username, str) or not isinstance(password, str):
+        return web.json_response({"ok": False, "error": "invalid_credentials"}, status=401)
 
-async def callback_router(
+    accounts = await asyncio.to_thread(
+        db_select,
+        "app_accounts",
+        "id,username,username_normalized,password_hash,telegram_user_id",
+        {"username_normalized": _normalise_username(username)},
+        1,
+    )
+    account = accounts[0] if accounts else None
+    stored_hash = account.get("password_hash") if account else None
+    if not stored_hash or not _verify_password(password, stored_hash):
+        return web.json_response({"ok": False, "error": "invalid_credentials"}, status=401)
+
+    token = await asyncio.to_thread(_create_app_session, account["id"])
+    if not token:
+        return web.json_response({"ok": False, "error": "session_creation_failed"}, status=500)
+    return web.json_response({
+        "ok": True,
+        "token": token,
+        "expires_in": AUTH_SESSION_DAYS * 24 * 60 * 60,
+        "account": {
+            "id": account["id"],
+            "username": account["username"],
+            "telegram_linked": bool(account.get("telegram_user_id")),
+        },
+    })
+
+async def api_auth_me(request):
+    token = _bearer_token(request)
+    account = await asyncio.to_thread(_get_account_for_token, token) if token else None
+    if not account:
+        return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+    return web.json_response({
+        "ok": True,
+        "account": {
+            "id": account["id"],
+            "username": account["username"],
+            "telegram_linked": bool(account.get("telegram_user_id")),
+        },
+    })
+
+async def api_auth_logout(request):
+    token = _bearer_token(request)
+    if not token:
+        return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+    sessions = await asyncio.to_thread(
+        db_select, "app_sessions", filters_dict={"token_hash": _sha256(token)}, limit=1
+    )
+    if not sessions:
+        return web.json_response({"ok": True})
+    await asyncio.to_thread(
+        db_update,
+        "app_sessions",
+        {"revoked_at": _iso_utc(_utc_now())},
+        {"id": sessions[0]["id"]},
+    )
+    return web.json_response({"ok": True})
+
+async def api_auth_telegram_start(request):
+    if _auth_rate_limited(request, "telegram_start"):
+        return web.json_response({"ok": False, "error": "too_many_attempts"}, status=429)
+
+    application = request.app.get("telegram_application")
+    if not application:
+        return web.json_response({"ok": False, "error": "telegram_unavailable"}, status=503)
+    try:
+        bot_info = await application.bot.get_me()
+    except Exception as exc:
+        print(f"[AUTH TELEGRAM BOT INFO ERROR] {exc}")
+        return web.json_response({"ok": False, "error": "telegram_unavailable"}, status=503)
+
+    challenge = secrets.token_urlsafe(24)
+    expires_at = _iso_utc(_utc_now() + timedelta(minutes=AUTH_CHALLENGE_MINUTES))
+    created = await asyncio.to_thread(
+        db_insert,
+        "telegram_login_challenges",
+        {
+            "challenge_hash": _sha256(challenge),
+            "expires_at": expires_at,
+        },
+    )
+    if not created:
+        return web.json_response({"ok": False, "error": "challenge_creation_failed"}, status=500)
+
+    return web.json_response({
+        "ok": True,
+        "bot_link": f"https://t.me/{bot_info.username}?start=auth_{challenge}",
+        "expires_in": AUTH_CHALLENGE_MINUTES * 60,
+        "message": "Открой ссылку и подтверди вход в Telegram-боте, затем проверь статус.",
+    })
+
+async def api_auth_telegram_status(request):
+    challenge = request.query.get("challenge", "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{20,100}", challenge):
+        return web.json_response({"ok": False, "error": "invalid_challenge"}, status=400)
+
+    rows = await asyncio.to_thread(
+        db_select,
+        "telegram_login_challenges",
+        filters_dict={"challenge_hash": _sha256(challenge)},
+        limit=1,
+    )
+    if not rows:
+        return web.json_response({"ok": False, "error": "challenge_not_found"}, status=404)
+    row = rows[0]
+    if row.get("consumed_at"):
+        return web.json_response({"ok": False, "error": "challenge_already_used"}, status=410)
+    expires = _parse_datetime(row.get("expires_at"))
+    if not expires or expires <= _utc_now():
+        return web.json_response({"ok": False, "error": "challenge_expired"}, status=410)
+    if not row.get("confirmed_at") or not row.get("telegram_user_id"):
+        return web.json_response({"ok": True, "confirmed": False})
+
+    telegram_id = int(row["telegram_user_id"])
+    accounts = await asyncio.to_thread(
+        db_select,
+        "app_accounts",
+        filters_dict={"telegram_user_id": telegram_id},
+        limit=1,
+    )
+    account = accounts[0] if accounts else None
+
+    if not account:
+        # Telegram-only account; keep Telegram bot's existing users table and balances intact.
+        created = await asyncio.to_thread(
+            db_insert,
+            "app_accounts",
+            {
+                "username": f"tg_{telegram_id}",
+                "username_normalized": f"tg_{telegram_id}",
+                "password_hash": None,
+                "telegram_user_id": telegram_id,
+            },
+        )
+        if not created:
+            # If two polls raced, re-read the account before returning an error.
+            accounts = await asyncio.to_thread(
+                db_select,
+                "app_accounts",
+                filters_dict={"telegram_user_id": telegram_id},
+                limit=1,
+            )
+            account = accounts[0] if accounts else None
+        else:
+            account = created[0]
+
+    if not account:
+        return web.json_response({"ok": False, "error": "telegram_account_failed"}, status=500)
+
+    token = await asyncio.to_thread(_create_app_session, account["id"])
+    if not token:
+        return web.json_response({"ok": False, "error": "session_creation_failed"}, status=500)
+
+    await asyncio.to_thread(
+        db_update,
+        "telegram_login_challenges",
+        {"consumed_at": _iso_utc(_utc_now())},
+        {"id": row["id"]},
+    )
+    return web.json_response({
+        "ok": True,
+        "confirmed": True,
+        "token": token,
+        "expires_in": AUTH_SESSION_DAYS * 24 * 60 * 60,
+        "account": {
+            "id": account["id"],
+            "username": account["username"],
+            "telegram_linked": True,
+        },
+    })
+# VexMart module extension. Shared names are injected by bot.py after imports.
+from bot import *
+import bot as _bot
+
+async def confirm_telegram_auth_start(update, context, payload):
+    """Confirm a one-time app login challenge from a Telegram deep link."""
+    challenge = payload[len("auth_"):]
+    if not re.fullmatch(r"[A-Za-z0-9_-]{20,100}", challenge):
+        return False
+
+    rows = await asyncio.to_thread(
+        db_select,
+        "telegram_login_challenges",
+        filters_dict={"challenge_hash": _sha256(challenge)},
+        limit=1,
+    )
+    if not rows:
+        await update.message.reply_text("❌ Ссылка входа не найдена или уже недействительна.")
+        return True
+
+    row = rows[0]
+    expires = _parse_datetime(row.get("expires_at"))
+    if row.get("consumed_at") or not expires or expires <= _utc_now():
+        await update.message.reply_text("⌛ Ссылка входа истекла. Вернись в приложение и запроси новую.")
+        return True
+
+    # Telegram supplies the identity; never trust an ID sent by the app.
+    telegram_user = update.effective_user
+    await asyncio.to_thread(ensure_user, telegram_user)
+    await asyncio.to_thread(
+        db_update,
+        "telegram_login_challenges",
+        {
+            "telegram_user_id": telegram_user.id,
+            "confirmed_at": _iso_utc(_utc_now()),
+        },
+        {"id": row["id"]},
+    )
+    await update.message.reply_text(
+        "✅ Вход в VexMart подтверждён!\n\n"
+        "Вернись в приложение — оно завершит вход автоматически."
+    )
+    return True
+
+async def health(request):
+    return web.Response(
+        text=f"VexMart {VERSION} is alive!"
+    )
+
+async def api_cors_middleware(request, handler):
+    """Allow the read-only catalog API to be called from Expo web preview."""
+    if request.method == "OPTIONS":
+        response = web.Response(status=204)
+    else:
+        response = await handler(request)
+
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+    return response
+
+async def api_stores(request):
+    """Return public store-card fields only; do not expose exact location data."""
+    stores = await asyncio.to_thread(
+        db_select,
+        "stores",
+        "id,name,description,status,created_at",
+        None,
+        100,
+        "created_at",
+        False,
+    )
+    return web.json_response({
+        "ok": True,
+        "count": len(stores),
+        "stores": stores,
+    })
+
+async def api_store_products(request):
+    try:
+        store_id = int(request.match_info["store_id"])
+        if store_id < 1:
+            raise ValueError
+    except (TypeError, ValueError):
+        return web.json_response(
+            {"ok": False, "error": "invalid_store_id"},
+            status=400,
+        )
+
+    stores = await asyncio.to_thread(
+        db_select,
+        "stores",
+        "id,name,status",
+        {"id": store_id},
+        1,
+    )
+    if not stores:
+        return web.json_response(
+            {"ok": False, "error": "store_not_found"},
+            status=404,
+        )
+
+    products = await asyncio.to_thread(
+        db_select,
+        "products",
+        "id,name,description,price,store_id,cashback,created_at,category_id",
+        {"store_id": store_id},
+        100,
+        "created_at",
+        False,
+    )
+    return web.json_response({
+        "ok": True,
+        "store": stores[0],
+        "count": len(products),
+        "products": products,
+    })
+
+async def api_options(request):
+    return web.Response(status=204)
+
+async def start_web_server(
+    application,
+):
+    port = int(
+        os.getenv(
+            "PORT",
+            "10000",
+        )
+    )
+
+    app = web.Application(middlewares=[api_cors_middleware])
+    app["telegram_application"] = application
+
+    app.router.add_get(
+        "/",
+        health,
+    )
+
+    app.router.add_get(
+        "/health",
+        health,
+    )
+    app.router.add_get("/api/stores", api_stores)
+
+    # Authentication API. Secrets stay on the server; only token hashes are stored.
+    app.router.add_post("/api/auth/register", api_auth_register)
+    app.router.add_post("/api/auth/login", api_auth_login)
+    app.router.add_get("/api/auth/me", api_auth_me)
+    app.router.add_post("/api/auth/logout", api_auth_logout)
+    app.router.add_post("/api/auth/telegram/start", api_auth_telegram_start)
+    app.router.add_get("/api/auth/telegram/status", api_auth_telegram_status)
+    app.router.add_get(
+        "/api/stores/{store_id}/products",
+        api_store_products,
+    )
+    app.router.add_route("OPTIONS", "/{tail:.*}", api_options)
+
+    runner = web.AppRunner(app)
+
+    await runner.setup()
+
+    site = web.TCPSite(
+        runner,
+        "0.0.0.0",
+        port,
+    )
+
+    await site.start()
+
+    application.bot_data[
+        "web_runner"
+    ] = runner
+
+    print(
+        f"[WEB] Health server started "
+        f"on port {port}"
+    )
+
+    await start_keep_alive(application)
+    await start_salary_scheduler(application)
+
+async def stop_web_server(
+    application,
+):
+    runner = application.bot_data.get(
+        "web_runner"
+    )
+
+    if runner:
+        try:
+            await runner.cleanup()
+
+        except Exception as e:
+            print(
+                f"[WEB CLEANUP ERROR] {e}"
+            )
+
+    await stop_keep_alive(application)
+    await stop_salary_scheduler(application)
+
+async def error_handler(
+    update,
+    context,
+):
+    print(
+        "[BOT ERROR]",
+        context.error,
+    )
+
+async def diagnostics_command(update, context):
+    """Read-only health check; available only to admins."""
+    user = update.effective_user
+    if not user or not is_admin(user.id):
+        if update.message:
+            await update.message.reply_text("⛔ Нет доступа.")
+        return
+
+    started = datetime.now(timezone.utc)
+    report = [f"🩺 VexMart diagnostics — {VERSION}", f"Время UTC: {started.strftime('%Y-%m-%d %H:%M:%S')}"]
+
+    try:
+        me = await asyncio.wait_for(context.bot.get_me(), timeout=12)
+        report.append(f"✅ Telegram API: доступен (@{me.username or 'без username'})")
+    except Exception as exc:
+        report.append(f"❌ Telegram API: {type(exc).__name__}: {str(exc)[:180]}")
+
+    try:
+        def _check_supabase():
+            return supabase.table("users").select("id").limit(1).execute()
+        result = await asyncio.wait_for(asyncio.to_thread(_check_supabase), timeout=15)
+        report.append(f"✅ Supabase: ответ получен (тестовая выборка: {len(result.data or [])} строк)")
+    except Exception as exc:
+        report.append(f"❌ Supabase: {type(exc).__name__}: {str(exc)[:180]}")
+
+    report.append(f"🐍 Python: {__import__('sys').version.split()[0]}")
+    render_detected = bool(os.getenv("RENDER") or os.getenv("RENDER_SERVICE_ID"))
+    report.append("☁️ Render: окружение обнаружено" if render_detected else "☁️ Render: признак окружения не найден")
+    last_callback = context.application.bot_data.get("last_callback_duration_ms")
+    report.append(f"⏱ Последняя обработка кнопки: {last_callback} мс" if last_callback is not None else "⏱ Время обработки кнопок: пока нет замеров")
+    report.append("ℹ️ Проверка только читает данные; баланс, товары и заказы не изменяются.")
+    report.append("ℹ️ Тестовая покупка не запускается: для неё нужна отдельная безопасная транзакция/тестовая схема БД.")
+    text = "\n".join(report)
+    if update.message:
+        await update.message.reply_text(text[:4000])
+    elif update.callback_query:
+        await update.callback_query.edit_message_text(text[:4000], reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Назад", callback_data="admin")]]))
+        await safe_query_answer(update.callback_query)
+
+async def callback_router(update, context):
+    """Measure callback handling time without changing routing behavior."""
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    try:
+        return await _callback_router_impl(update, context)
+    finally:
+        elapsed_ms = round((loop.time() - started) * 1000, 1)
+        context.application.bot_data["last_callback_duration_ms"] = elapsed_ms
+        if elapsed_ms >= 3000:
+            print(f"[SLOW CALLBACK] {elapsed_ms} ms", flush=True)
+
+async def _callback_router_impl(
     update,
     context,
 ):
@@ -6477,6 +6181,10 @@ async def callback_router(
     print(f"[CALLBACK RECEIVED] user={query.from_user.id}, data={data}", flush=True)
 
     try:
+
+        if data == "admin_diagnostics":
+            await diagnostics_command(update, context)
+            return
 
         # ----------------------------
         # DAILY BONUS
@@ -7073,7 +6781,7 @@ async def callback_router(
             if not is_superadmin(query.from_user.id):
                 await safe_query_answer(query,"Нет доступа.",show_alert=True); return
             plan_id=int(data.rsplit("_",1)[1])
-            if not db_select("salary_plans",filters_dict={"id":plan_id},limit=1):
+            if not await asyncio.to_thread(db_select, 'salary_plans', filters_dict={'id': plan_id}, limit=1):
                 await safe_query_answer(query,"План не найден.",show_alert=True); return
             context.user_data["salary_edit_plan_id"]=plan_id
             await query.edit_message_text(f"Введи новую сумму VXC для плана #{plan_id} (1–1 000 000):")
@@ -7082,7 +6790,7 @@ async def callback_router(
             if not is_superadmin(query.from_user.id):
                 await safe_query_answer(query,"Нет доступа.",show_alert=True); return
             plan_id=int(data.rsplit("_",1)[1])
-            db_delete("salary_plans",{"id":plan_id})
+            await asyncio.to_thread(db_delete, 'salary_plans', {'id': plan_id})
             await salary_plans(update,context); return
         if data in {"salary_once", "salary_repeat"}:
             if not is_superadmin(query.from_user.id):
@@ -7092,10 +6800,10 @@ async def callback_router(
                 await safe_query_answer(query, "Сессия истекла. Начни заново.", show_alert=True); return
             if data == "salary_once":
                 target_id=int(draft["recipient_id"]); amount=int(draft["amount"])
-                target=get_user(target_id)
-                if not target or not add_balance(target_id,amount):
+                target=await asyncio.to_thread(get_user, target_id)
+                if not target or not await asyncio.to_thread(add_balance, target_id, amount):
                     await safe_query_answer(query,"Не удалось начислить зарплату.",show_alert=True); return
-                db_insert("salary_payments",{"recipient_id":target_id,"amount":amount,"created_by":query.from_user.id,"payment_type":"manual"})
+                await asyncio.to_thread(db_insert, 'salary_payments', {'recipient_id': target_id, 'amount': amount, 'created_by': query.from_user.id, 'payment_type': 'manual'})
                 context.user_data.pop("salary_draft",None)
                 await query.edit_message_text(f"✅ Начислено {amount} VXC администратору {target_id}. Баланс не списывался ни у кого.",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ К зарплате",callback_data="salary_menu")]]))
                 await notify_user(context.bot,target_id,f"💰 Тебе начислена зарплата: +{amount} VXC.")
@@ -7285,11 +6993,6 @@ async def callback_router(
             "⚠️ Произошла ошибка.",
         )
 
-
-# ============================================================
-# TEXT HANDLER
-# ============================================================
-
 async def text_handler(
     update,
     context,
@@ -7302,7 +7005,7 @@ async def text_handler(
         except ValueError: new_amount=0
         if not 1 <= new_amount <= 1_000_000:
             await update.message.reply_text("Введи целое число от 1 до 1 000 000 VXC."); return
-        db_update("salary_plans",{"amount":new_amount},{"id":edit_plan_id})
+        await asyncio.to_thread(db_update, 'salary_plans', {'amount': new_amount}, {'id': edit_plan_id})
         context.user_data.pop("salary_edit_plan_id",None)
         await update.message.reply_text(f"✅ Сумма выплат в плане #{edit_plan_id} изменена на {new_amount} VXC.")
         return
@@ -7406,11 +7109,6 @@ async def text_handler(
         ),
     )
 
-
-# ============================================================
-# LOCATION HANDLER
-# ============================================================
-
 async def location_handler(
     update,
     context,
@@ -7419,11 +7117,6 @@ async def location_handler(
         update,
         context,
     )
-
-
-# ============================================================
-# AUTO-REFRESH / TELEGRAM KEEP-ALIVE
-# ============================================================
 
 async def telegram_keep_alive(application):
     """
@@ -7443,13 +7136,11 @@ async def telegram_keep_alive(application):
 
         await asyncio.sleep(5 * 60)
 
-
 async def start_keep_alive(application):
     task = asyncio.create_task(
         telegram_keep_alive(application)
     )
     application.bot_data["keep_alive_task"] = task
-
 
 async def stop_keep_alive(application):
     task = application.bot_data.get("keep_alive_task")
@@ -7462,25 +7153,21 @@ async def stop_keep_alive(application):
         except asyncio.CancelledError:
             pass
 
-
-# ============================================================
-# APP AUTHENTICATION
-# ============================================================
-
 AUTH_SESSION_DAYS = 30
-AUTH_CHALLENGE_MINUTES = 5
-AUTH_RATE_WINDOW_SECONDS = 600
-AUTH_RATE_MAX_ATTEMPTS = 10
-_auth_attempts = defaultdict(deque)
 
+AUTH_CHALLENGE_MINUTES = 5
+
+AUTH_RATE_WINDOW_SECONDS = 600
+
+AUTH_RATE_MAX_ATTEMPTS = 10
+
+_auth_attempts = defaultdict(deque)
 
 def _utc_now():
     return datetime.now(timezone.utc)
 
-
 def _iso_utc(value):
     return value.isoformat()
-
 
 def _parse_datetime(value):
     try:
@@ -7491,10 +7178,8 @@ def _parse_datetime(value):
     except (TypeError, ValueError):
         return None
 
-
 def _sha256(value):
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
-
 
 def _hash_password(password, salt=None):
     salt_bytes = salt or secrets.token_bytes(16)
@@ -7507,7 +7192,6 @@ def _hash_password(password, salt=None):
         dklen=64,
     )
     return f"scrypt$16384$8$1${salt_bytes.hex()}${digest.hex()}"
-
 
 def _verify_password(password, stored):
     try:
@@ -7526,10 +7210,8 @@ def _verify_password(password, stored):
     except (ValueError, TypeError, MemoryError):
         return False
 
-
 def _normalise_username(username):
     return str(username or "").strip().casefold()
-
 
 def _valid_username(username):
     if not isinstance(username, str):
@@ -7539,7 +7221,6 @@ def _valid_username(username):
         3 <= len(username) <= 24
         and all(ch.isalnum() or ch in "_.-" for ch in username)
     )
-
 
 def _auth_rate_limited(request, action):
     now = _utc_now().timestamp()
@@ -7553,14 +7234,12 @@ def _auth_rate_limited(request, action):
     attempts.append(now)
     return False
 
-
 def _bearer_token(request):
     value = request.headers.get("Authorization", "")
     if not value.lower().startswith("bearer "):
         return None
     token = value[7:].strip()
     return token if 20 <= len(token) <= 256 else None
-
 
 def _get_account_for_token(token):
     sessions = db_select(
@@ -7581,7 +7260,6 @@ def _get_account_for_token(token):
     )
     return accounts[0] if accounts else None
 
-
 def _create_app_session(account_id):
     token = secrets.token_urlsafe(40)
     created = db_insert("app_sessions", {
@@ -7591,14 +7269,12 @@ def _create_app_session(account_id):
     })
     return token if created else None
 
-
 async def _read_json_object(request):
     try:
         value = await request.json()
     except Exception:
         return None
     return value if isinstance(value, dict) else None
-
 
 async def api_auth_register(request):
     if _auth_rate_limited(request, "register"):
@@ -7661,486 +7337,3 @@ async def api_auth_register(request):
             "telegram_linked": bool(account.get("telegram_user_id")),
         },
     }, status=201)
-
-
-async def api_auth_login(request):
-    if _auth_rate_limited(request, "login"):
-        return web.json_response(
-            {"ok": False, "error": "too_many_attempts"},
-            status=429,
-        )
-
-    data = await _read_json_object(request)
-    if not data:
-        return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
-    username = data.get("username")
-    password = data.get("password")
-    if not isinstance(username, str) or not isinstance(password, str):
-        return web.json_response({"ok": False, "error": "invalid_credentials"}, status=401)
-
-    accounts = await asyncio.to_thread(
-        db_select,
-        "app_accounts",
-        "id,username,username_normalized,password_hash,telegram_user_id",
-        {"username_normalized": _normalise_username(username)},
-        1,
-    )
-    account = accounts[0] if accounts else None
-    stored_hash = account.get("password_hash") if account else None
-    if not stored_hash or not _verify_password(password, stored_hash):
-        return web.json_response({"ok": False, "error": "invalid_credentials"}, status=401)
-
-    token = await asyncio.to_thread(_create_app_session, account["id"])
-    if not token:
-        return web.json_response({"ok": False, "error": "session_creation_failed"}, status=500)
-    return web.json_response({
-        "ok": True,
-        "token": token,
-        "expires_in": AUTH_SESSION_DAYS * 24 * 60 * 60,
-        "account": {
-            "id": account["id"],
-            "username": account["username"],
-            "telegram_linked": bool(account.get("telegram_user_id")),
-        },
-    })
-
-
-async def api_auth_me(request):
-    token = _bearer_token(request)
-    account = await asyncio.to_thread(_get_account_for_token, token) if token else None
-    if not account:
-        return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
-    return web.json_response({
-        "ok": True,
-        "account": {
-            "id": account["id"],
-            "username": account["username"],
-            "telegram_linked": bool(account.get("telegram_user_id")),
-        },
-    })
-
-
-async def api_auth_logout(request):
-    token = _bearer_token(request)
-    if not token:
-        return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
-    sessions = await asyncio.to_thread(
-        db_select, "app_sessions", filters_dict={"token_hash": _sha256(token)}, limit=1
-    )
-    if not sessions:
-        return web.json_response({"ok": True})
-    await asyncio.to_thread(
-        db_update,
-        "app_sessions",
-        {"revoked_at": _iso_utc(_utc_now())},
-        {"id": sessions[0]["id"]},
-    )
-    return web.json_response({"ok": True})
-
-
-async def api_auth_telegram_start(request):
-    if _auth_rate_limited(request, "telegram_start"):
-        return web.json_response({"ok": False, "error": "too_many_attempts"}, status=429)
-
-    application = request.app.get("telegram_application")
-    if not application:
-        return web.json_response({"ok": False, "error": "telegram_unavailable"}, status=503)
-    try:
-        bot_info = await application.bot.get_me()
-    except Exception as exc:
-        print(f"[AUTH TELEGRAM BOT INFO ERROR] {exc}")
-        return web.json_response({"ok": False, "error": "telegram_unavailable"}, status=503)
-
-    challenge = secrets.token_urlsafe(24)
-    expires_at = _iso_utc(_utc_now() + timedelta(minutes=AUTH_CHALLENGE_MINUTES))
-    created = await asyncio.to_thread(
-        db_insert,
-        "telegram_login_challenges",
-        {
-            "challenge_hash": _sha256(challenge),
-            "expires_at": expires_at,
-        },
-    )
-    if not created:
-        return web.json_response({"ok": False, "error": "challenge_creation_failed"}, status=500)
-
-    return web.json_response({
-        "ok": True,
-        "bot_link": f"https://t.me/{bot_info.username}?start=auth_{challenge}",
-        "expires_in": AUTH_CHALLENGE_MINUTES * 60,
-        "message": "Открой ссылку и подтверди вход в Telegram-боте, затем проверь статус.",
-    })
-
-
-async def api_auth_telegram_status(request):
-    challenge = request.query.get("challenge", "").strip()
-    if not re.fullmatch(r"[A-Za-z0-9_-]{20,100}", challenge):
-        return web.json_response({"ok": False, "error": "invalid_challenge"}, status=400)
-
-    rows = await asyncio.to_thread(
-        db_select,
-        "telegram_login_challenges",
-        filters_dict={"challenge_hash": _sha256(challenge)},
-        limit=1,
-    )
-    if not rows:
-        return web.json_response({"ok": False, "error": "challenge_not_found"}, status=404)
-    row = rows[0]
-    if row.get("consumed_at"):
-        return web.json_response({"ok": False, "error": "challenge_already_used"}, status=410)
-    expires = _parse_datetime(row.get("expires_at"))
-    if not expires or expires <= _utc_now():
-        return web.json_response({"ok": False, "error": "challenge_expired"}, status=410)
-    if not row.get("confirmed_at") or not row.get("telegram_user_id"):
-        return web.json_response({"ok": True, "confirmed": False})
-
-    telegram_id = int(row["telegram_user_id"])
-    accounts = await asyncio.to_thread(
-        db_select,
-        "app_accounts",
-        filters_dict={"telegram_user_id": telegram_id},
-        limit=1,
-    )
-    account = accounts[0] if accounts else None
-
-    if not account:
-        # Telegram-only account; keep Telegram bot's existing users table and balances intact.
-        created = await asyncio.to_thread(
-            db_insert,
-            "app_accounts",
-            {
-                "username": f"tg_{telegram_id}",
-                "username_normalized": f"tg_{telegram_id}",
-                "password_hash": None,
-                "telegram_user_id": telegram_id,
-            },
-        )
-        if not created:
-            # If two polls raced, re-read the account before returning an error.
-            accounts = await asyncio.to_thread(
-                db_select,
-                "app_accounts",
-                filters_dict={"telegram_user_id": telegram_id},
-                limit=1,
-            )
-            account = accounts[0] if accounts else None
-        else:
-            account = created[0]
-
-    if not account:
-        return web.json_response({"ok": False, "error": "telegram_account_failed"}, status=500)
-
-    token = await asyncio.to_thread(_create_app_session, account["id"])
-    if not token:
-        return web.json_response({"ok": False, "error": "session_creation_failed"}, status=500)
-
-    await asyncio.to_thread(
-        db_update,
-        "telegram_login_challenges",
-        {"consumed_at": _iso_utc(_utc_now())},
-        {"id": row["id"]},
-    )
-    return web.json_response({
-        "ok": True,
-        "confirmed": True,
-        "token": token,
-        "expires_in": AUTH_SESSION_DAYS * 24 * 60 * 60,
-        "account": {
-            "id": account["id"],
-            "username": account["username"],
-            "telegram_linked": True,
-        },
-    })
-
-
-async def confirm_telegram_auth_start(update, context, payload):
-    """Confirm a one-time app login challenge from a Telegram deep link."""
-    challenge = payload[len("auth_"):]
-    if not re.fullmatch(r"[A-Za-z0-9_-]{20,100}", challenge):
-        return False
-
-    rows = await asyncio.to_thread(
-        db_select,
-        "telegram_login_challenges",
-        filters_dict={"challenge_hash": _sha256(challenge)},
-        limit=1,
-    )
-    if not rows:
-        await update.message.reply_text("❌ Ссылка входа не найдена или уже недействительна.")
-        return True
-
-    row = rows[0]
-    expires = _parse_datetime(row.get("expires_at"))
-    if row.get("consumed_at") or not expires or expires <= _utc_now():
-        await update.message.reply_text("⌛ Ссылка входа истекла. Вернись в приложение и запроси новую.")
-        return True
-
-    # Telegram supplies the identity; never trust an ID sent by the app.
-    telegram_user = update.effective_user
-    await asyncio.to_thread(ensure_user, telegram_user)
-    await asyncio.to_thread(
-        db_update,
-        "telegram_login_challenges",
-        {
-            "telegram_user_id": telegram_user.id,
-            "confirmed_at": _iso_utc(_utc_now()),
-        },
-        {"id": row["id"]},
-    )
-    await update.message.reply_text(
-        "✅ Вход в VexMart подтверждён!\n\n"
-        "Вернись в приложение — оно завершит вход автоматически."
-    )
-    return True
-
-
-# ============================================================
-# WEB SERVER + READ-ONLY CATALOG API
-# ============================================================
-
-async def health(request):
-    return web.Response(
-        text=f"VexMart {VERSION} is alive!"
-    )
-
-
-@web.middleware
-async def api_cors_middleware(request, handler):
-    """Allow the read-only catalog API to be called from Expo web preview."""
-    if request.method == "OPTIONS":
-        response = web.Response(status=204)
-    else:
-        response = await handler(request)
-
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
-    return response
-
-
-async def api_stores(request):
-    """Return public store-card fields only; do not expose exact location data."""
-    stores = await asyncio.to_thread(
-        db_select,
-        "stores",
-        "id,name,description,status,created_at",
-        None,
-        100,
-        "created_at",
-        False,
-    )
-    return web.json_response({
-        "ok": True,
-        "count": len(stores),
-        "stores": stores,
-    })
-
-
-async def api_store_products(request):
-    try:
-        store_id = int(request.match_info["store_id"])
-        if store_id < 1:
-            raise ValueError
-    except (TypeError, ValueError):
-        return web.json_response(
-            {"ok": False, "error": "invalid_store_id"},
-            status=400,
-        )
-
-    stores = await asyncio.to_thread(
-        db_select,
-        "stores",
-        "id,name,status",
-        {"id": store_id},
-        1,
-    )
-    if not stores:
-        return web.json_response(
-            {"ok": False, "error": "store_not_found"},
-            status=404,
-        )
-
-    products = await asyncio.to_thread(
-        db_select,
-        "products",
-        "id,name,description,price,store_id,cashback,created_at,category_id",
-        {"store_id": store_id},
-        100,
-        "created_at",
-        False,
-    )
-    return web.json_response({
-        "ok": True,
-        "store": stores[0],
-        "count": len(products),
-        "products": products,
-    })
-
-
-async def api_options(request):
-    return web.Response(status=204)
-
-
-async def start_web_server(
-    application,
-):
-    port = int(
-        os.getenv(
-            "PORT",
-            "10000",
-        )
-    )
-
-    app = web.Application(middlewares=[api_cors_middleware])
-    app["telegram_application"] = application
-
-    app.router.add_get(
-        "/",
-        health,
-    )
-
-    app.router.add_get(
-        "/health",
-        health,
-    )
-    app.router.add_get("/api/stores", api_stores)
-
-    # Authentication API. Secrets stay on the server; only token hashes are stored.
-    app.router.add_post("/api/auth/register", api_auth_register)
-    app.router.add_post("/api/auth/login", api_auth_login)
-    app.router.add_get("/api/auth/me", api_auth_me)
-    app.router.add_post("/api/auth/logout", api_auth_logout)
-    app.router.add_post("/api/auth/telegram/start", api_auth_telegram_start)
-    app.router.add_get("/api/auth/telegram/status", api_auth_telegram_status)
-    app.router.add_get(
-        "/api/stores/{store_id}/products",
-        api_store_products,
-    )
-    app.router.add_route("OPTIONS", "/{tail:.*}", api_options)
-
-    runner = web.AppRunner(app)
-
-    await runner.setup()
-
-    site = web.TCPSite(
-        runner,
-        "0.0.0.0",
-        port,
-    )
-
-    await site.start()
-
-    application.bot_data[
-        "web_runner"
-    ] = runner
-
-    print(
-        f"[WEB] Health server started "
-        f"on port {port}"
-    )
-
-    await start_keep_alive(application)
-    await start_salary_scheduler(application)
-
-
-async def stop_web_server(
-    application,
-):
-    runner = application.bot_data.get(
-        "web_runner"
-    )
-
-    if runner:
-        try:
-            await runner.cleanup()
-
-        except Exception as e:
-            print(
-                f"[WEB CLEANUP ERROR] {e}"
-            )
-
-    await stop_keep_alive(application)
-    await stop_salary_scheduler(application)
-
-
-# ============================================================
-# ERROR HANDLER
-# ============================================================
-
-async def error_handler(
-    update,
-    context,
-):
-    print(
-        "[BOT ERROR]",
-        context.error,
-    )
-
-
-# ============================================================
-# MAIN
-# ============================================================
-
-def main():
-    application = (
-        Application.builder()
-        .token(BOT_TOKEN)
-        .post_init(
-            start_web_server
-        )
-        .post_shutdown(
-            stop_web_server
-        )
-        .build()
-    )
-
-    application.add_handler(
-        CommandHandler(
-            "start",
-            start,
-        )
-    )
-
-    application.add_handler(
-        CommandHandler(
-            "salary",
-            salary_command,
-        )
-    )
-
-    application.add_handler(
-        CallbackQueryHandler(
-            callback_router,
-        )
-    )
-
-    application.add_handler(
-        MessageHandler(
-            filters.LOCATION,
-            location_handler,
-        )
-    )
-
-    application.add_handler(
-        MessageHandler(
-            filters.TEXT
-            & ~filters.COMMAND,
-            text_handler,
-        )
-    )
-
-    application.add_error_handler(
-        error_handler
-    )
-
-    print(
-        f"🚀 VexMart {VERSION} starting..."
-    )
-
-    application.run_polling(
-        drop_pending_updates=True
-    )
-
-
-if __name__ == "__main__":
-    main()
