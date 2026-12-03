@@ -1588,90 +1588,6 @@ def get_daily_bonus(user_id):
 
     return rows[0] if rows else None
 
-# ============================================================
-# LOAD THE FOUR CONNECTED CODE MODULES
-# ============================================================
-import bot_part2 as _part2
-import bot_part3 as _part3
-import bot_part4 as _part4
-import bot_part5 as _part5
-
-# All companion modules share one function namespace so handlers can call
-# helpers located in any file without circular-import problems.
-_shared_namespace = dict(globals())
-for _module in (_part2, _part3, _part4, _part5):
-    _shared_namespace.update({k: v for k, v in vars(_module).items() if not k.startswith('__')})
-globals().update(_shared_namespace)
-for _module in (_part2, _part3, _part4, _part5):
-    _module.__dict__.update(_shared_namespace)
-
-def main():
-    application = (
-        Application.builder()
-        .token(BOT_TOKEN)
-        .post_init(
-            start_web_server
-        )
-        .post_shutdown(
-            stop_web_server
-        )
-        .build()
-    )
-
-    application.add_handler(
-        CommandHandler(
-            "start",
-            start,
-        )
-    )
-
-    application.add_handler(
-        CommandHandler(
-            "salary",
-            salary_command,
-        )
-    )
-    application.add_handler(CommandHandler("diagnostics", diagnostics_command))
-
-    application.add_handler(
-        CallbackQueryHandler(
-            callback_router,
-        )
-    )
-
-    application.add_handler(
-        MessageHandler(
-            filters.LOCATION,
-            location_handler,
-        )
-    )
-
-    application.add_handler(
-        MessageHandler(
-            filters.TEXT
-            & ~filters.COMMAND,
-            text_handler,
-        )
-    )
-
-    application.add_error_handler(
-        error_handler
-    )
-
-    print(
-        f"🚀 VexMart {VERSION} starting..."
-    )
-
-    application.run_polling(
-        drop_pending_updates=True
-    )
-
-
-if __name__ == "__main__":
-    main()
-# VexMart module extension. Shared names are injected by bot.py after imports.
-from bot import *
-import bot as _bot
 
 async def claim_daily_bonus(
     update,
@@ -3060,9 +2976,6 @@ async def delete_store(
     )
 
     await safe_query_answer(query)
-# VexMart module extension. Shared names are injected by bot.py after imports.
-from bot import *
-import bot as _bot
 
 async def show_product(
     update,
@@ -4513,9 +4426,6 @@ async def my_store(
     )
 
     await safe_query_answer(query)
-# VexMart module extension. Shared names are injected by bot.py after imports.
-from bot import *
-import bot as _bot
 
 async def store_sellers(
     update,
@@ -5911,9 +5821,6 @@ async def api_auth_telegram_status(request):
             "telegram_linked": True,
         },
     })
-# VexMart module extension. Shared names are injected by bot.py after imports.
-from bot import *
-import bot as _bot
 
 async def confirm_telegram_auth_start(update, context, payload):
     """Confirm a one-time app login challenge from a Telegram deep link."""
@@ -7337,3 +7244,67 @@ async def api_auth_register(request):
             "telegram_linked": bool(account.get("telegram_user_id")),
         },
     }, status=201)
+
+def main():
+    application = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .post_init(
+            start_web_server
+        )
+        .post_shutdown(
+            stop_web_server
+        )
+        .build()
+    )
+
+    application.add_handler(
+        CommandHandler(
+            "start",
+            start,
+        )
+    )
+
+    application.add_handler(
+        CommandHandler(
+            "salary",
+            salary_command,
+        )
+    )
+    application.add_handler(CommandHandler("diagnostics", diagnostics_command))
+
+    application.add_handler(
+        CallbackQueryHandler(
+            callback_router,
+        )
+    )
+
+    application.add_handler(
+        MessageHandler(
+            filters.LOCATION,
+            location_handler,
+        )
+    )
+
+    application.add_handler(
+        MessageHandler(
+            filters.TEXT
+            & ~filters.COMMAND,
+            text_handler,
+        )
+    )
+
+    application.add_error_handler(
+        error_handler
+    )
+
+    print(
+        f"🚀 VexMart {VERSION} starting..."
+    )
+
+    application.run_polling(
+        drop_pending_updates=True
+    )
+
+if __name__ == "__main__":
+    main()
