@@ -6028,6 +6028,156 @@ async def error_handler(
         context.error,
     )
 
+async def admin_test_purchase_menu(update, context):
+    """Показывает товары для безопасной имитации покупки (только чтение)."""
+    query = update.callback_query
+    user = query.from_user if query else update.effective_user
+    if not user or not is_admin(user.id):
+        if query:
+            await safe_query_answer(query, "⛔ Нет доступа.", show_alert=True)
+        elif update.effective_message:
+            await update.effective_message.reply_text("⛔ Нет доступа.")
+        return
+
+    try:
+        products = await asyncio.wait_for(
+            asyncio.to_thread(
+                db_select,
+                "products",
+                order_by="id",
+                ascending=False,
+                limit=10,
+            ),
+            timeout=15,
+        )
+    except Exception as exc:
+        products = None
+        error_text = f"{type(exc).__name__}: {str(exc)[:160]}"
+
+    if products is None:
+        text = "🧪 Тестовая покупка\n\n❌ Не удалось получить список товаров.\n" + error_text
+        buttons = [[InlineKeyboardButton("⬅️ К диагностике", callback_data="admin_diagnostics")]]
+    elif not products:
+        text = "🧪 Тестовая покупка\n\nВ каталоге пока нет товаров для проверки."
+        buttons = [[InlineKeyboardButton("⬅️ К диагностике", callback_data="admin_diagnostics")]]
+    else:
+        text = (
+            "🧪 Тестовая покупка — безопасный режим\n\n"
+            "Выбери товар. Бот проверит профиль покупателя, цену, баланс и магазин.\n"
+            "Реальный заказ не создаётся, VXC не списываются."
+        )
+        buttons = []
+        for product in products:
+            try:
+                product_id = int(product.get("id"))
+                price = int(product.get("price", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            name = str(product.get("name") or "Товар")[:35]
+            buttons.append([InlineKeyboardButton(
+                f"📦 {name} · {price} VXC",
+                callback_data=f"admin_test_purchase_product_{product_id}",
+            )])
+        buttons.append([InlineKeyboardButton("⬅️ К диагностике", callback_data="admin_diagnostics")])
+
+    markup = InlineKeyboardMarkup(buttons)
+    if query:
+        await query.edit_message_text(text[:4000], reply_markup=markup)
+        await safe_query_answer(query)
+    elif update.effective_message:
+        await update.effective_message.reply_text(text[:4000], reply_markup=markup)
+
+
+async def admin_test_purchase_run(update, context, product_id):
+    """Read-only dry-run: проверяет условия покупки, не вызывая checkout RPC."""
+    query = update.callback_query
+    user_id = query.from_user.id
+    if not is_admin(user_id):
+        await safe_query_answer(query, "⛔ Нет доступа.", show_alert=True)
+        return
+
+    try:
+        product_id = int(product_id)
+        buyer, product = await asyncio.gather(
+            asyncio.to_thread(get_user, user_id),
+            asyncio.to_thread(get_product, product_id),
+        )
+        store = None
+        if product and product.get("store_id"):
+            store = await asyncio.to_thread(get_store, product.get("store_id"))
+    except Exception as exc:
+        await query.edit_message_text(
+            "🧪 Тестовая покупка\n\n"
+            f"❌ Ошибка проверки: {type(exc).__name__}: {str(exc)[:180]}",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ К товарам", callback_data="admin_test_purchase")]]),
+        )
+        await safe_query_answer(query)
+        return
+
+    checks = []
+    passed = True
+    if buyer:
+        checks.append("✅ Профиль покупателя найден")
+    else:
+        checks.append("❌ Профиль покупателя не найден")
+        passed = False
+
+    if product:
+        checks.append(f"✅ Товар найден: {product_title(product)}")
+    else:
+        checks.append("❌ Товар не найден")
+        passed = False
+
+    price = None
+    if product:
+        try:
+            price = int(product.get("price", 0) or 0)
+            if price < 0:
+                raise ValueError("negative price")
+            checks.append(f"✅ Цена корректна: {price} VXC")
+        except (TypeError, ValueError):
+            checks.append("❌ Некорректная цена товара")
+            passed = False
+
+    if buyer and price is not None:
+        try:
+            balance = int(buyer.get("balance", 0) or 0)
+        except (TypeError, ValueError):
+            balance = -1
+        if balance >= price:
+            checks.append(f"✅ Баланса достаточно: {balance} VXC")
+        else:
+            checks.append(f"❌ Недостаточно средств: баланс {balance} VXC, нужно {price} VXC")
+            passed = False
+
+    if product:
+        if product.get("store_id") and store:
+            if store_is_open(store):
+                checks.append("✅ Магазин найден и открыт")
+            else:
+                checks.append("ℹ️ Магазин найден, но закрыт: реальный заказ должен попасть в очередь")
+        else:
+            checks.append("❌ Магазин товара не найден")
+            passed = False
+
+    result_label = "✅ ИМИТАЦИЯ ПРОЙДЕНА" if passed else "⚠️ ИМИТАЦИЯ НЕ ПРОЙДЕНА"
+    text = (
+        "🧪 Результат тестовой покупки\n\n"
+        f"{result_label}\n\n"
+        + "\n".join(checks)
+        + "\n\nℹ️ Это только проверка условий. Функция checkout_vxc не вызывалась.\n"
+        "💰 Баланс, товары, корзина и заказы не изменялись."
+    )
+    await query.edit_message_text(
+        text[:4000],
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔁 Проверить другой товар", callback_data="admin_test_purchase")],
+            [InlineKeyboardButton("⬅️ К диагностике", callback_data="admin_diagnostics")],
+        ]),
+    )
+    await safe_query_answer(query)
+
+
 async def diagnostics_command(update, context):
     """Read-only health check; available only to admins."""
     user = update.effective_user
@@ -6059,12 +6209,16 @@ async def diagnostics_command(update, context):
     last_callback = context.application.bot_data.get("last_callback_duration_ms")
     report.append(f"⏱ Последняя обработка кнопки: {last_callback} мс" if last_callback is not None else "⏱ Время обработки кнопок: пока нет замеров")
     report.append("ℹ️ Проверка только читает данные; баланс, товары и заказы не изменяются.")
-    report.append("ℹ️ Тестовая покупка не запускается: для неё нужна отдельная безопасная транзакция/тестовая схема БД.")
+    report.append("ℹ️ Тестовая покупка доступна отдельно в безопасном режиме: без списания VXC и создания заказа.")
     text = "\n".join(report)
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🧪 Тестовая покупка", callback_data="admin_test_purchase")],
+        [InlineKeyboardButton("⬅️ Назад", callback_data="admin")],
+    ])
     if update.message:
-        await update.message.reply_text(text[:4000])
+        await update.message.reply_text(text[:4000], reply_markup=keyboard)
     elif update.callback_query:
-        await update.callback_query.edit_message_text(text[:4000], reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Назад", callback_data="admin")]]))
+        await update.callback_query.edit_message_text(text[:4000], reply_markup=keyboard)
         await safe_query_answer(update.callback_query)
 
 async def callback_router(update, context):
@@ -6091,6 +6245,18 @@ async def _callback_router_impl(
 
         if data == "admin_diagnostics":
             await diagnostics_command(update, context)
+            return
+
+        if data == "admin_test_purchase":
+            await admin_test_purchase_menu(update, context)
+            return
+
+        if data.startswith("admin_test_purchase_product_"):
+            await admin_test_purchase_run(
+                update,
+                context,
+                data.rsplit("_", 1)[1],
+            )
             return
 
         # ----------------------------
