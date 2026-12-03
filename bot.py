@@ -5867,6 +5867,7 @@ async def health(request):
         text=f"VexMart {VERSION} is alive!"
     )
 
+@web.middleware
 async def api_cors_middleware(request, handler):
     """Allow the read-only catalog API to be called from Expo web preview."""
     if request.method == "OPTIONS":
