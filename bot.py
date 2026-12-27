@@ -5649,1886 +5649,1886 @@ async def api_auth_login(request):
     if _auth_rate_limited(request, "login"):
         return web.json_response(
             {"ok": False, "error": "too_many_attempts"},
-                for item in items
-            )
-        else:
-            item_text = (
-                f"• {order.get('product_name') or 'Товар'} ×{order.get('quantity', 1)}"
-            )
-
-        buyer = await asyncio.to_thread(get_user, order.get('buyer_id') or order.get('user_id'))
-        buyer_name = (buyer or {}).get("first_name") or (buyer or {}).get("username") or "Покупатель"
-        message = (
-            "🛒 Новый заказ!\n\n"
-            f"{item_text}\n\n"
-            f"💰 Сумма: {order.get('total_price', 0)} VXC\n"
-            f"👤 Покупатель: {buyer_name}\n"
-            f"🧾 Заказ: #{order.get('id')}"
+            status=429,
         )
-        for member_id in await asyncio.to_thread(get_store_member_ids, order.get('store_id')):
-            await notify_user(bot, member_id, message)
 
-def get_order_items(order_id):
-    """Возвращает позиции заказа; старые заказы поддерживаются через fallback."""
-    return db_select(
-        "order_items",
-        filters_dict={"order_id": order_id},
-        order_by="id",
-        ascending=True,
+    data = await _read_json_object(request)
+    if not data:
+        return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
+    username = data.get("username")
+    password = data.get("password")
+    if not isinstance(username, str) or not isinstance(password, str):
+        return web.json_response({"ok": False, "error": "invalid_credentials"}, status=401)
+
+    accounts = await asyncio.to_thread(
+        db_select,
+        "app_accounts",
+        "id,username,username_normalized,password_hash,telegram_user_id",
+        {"username_normalized": _normalise_username(username)},
+        1,
     )
+    account = accounts[0] if accounts else None
+    stored_hash = account.get("password_hash") if account else None
+    if not stored_hash or not _verify_password(password, stored_hash):
+        return web.json_response({"ok": False, "error": "invalid_credentials"}, status=401)
 
-def order_items_text(order, bullet="• "):
-    items = get_order_items(order.get("id"))
-    if items:
-        return "\n".join(
-            f"{bullet}{item.get('product_name') or 'Товар'} ×{item.get('quantity', 1)} — {item.get('total_price', 0)} VXC"
-            for item in items
-        )
-    return (
-        f"{bullet}{order.get('product_name') or 'Товар'} ×{order.get('quantity', 1)}"
-        f" — {order.get('total_price', 0)} VXC"
+    token = await asyncio.to_thread(_create_app_session, account["id"])
+    if not token:
+        return web.json_response({"ok": False, "error": "session_creation_failed"}, status=500)
+    return web.json_response({
+        "ok": True,
+        "token": token,
+        "expires_in": AUTH_SESSION_DAYS * 24 * 60 * 60,
+        "account": {
+            "id": account["id"],
+            "username": account["username"],
+            "telegram_linked": bool(account.get("telegram_user_id")),
+        },
+    })
+
+async def api_auth_me(request):
+    token = _bearer_token(request)
+    account = await asyncio.to_thread(_get_account_for_token, token) if token else None
+    if not account:
+        return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+    return web.json_response({
+        "ok": True,
+        "account": {
+            "id": account["id"],
+            "username": account["username"],
+            "telegram_linked": bool(account.get("telegram_user_id")),
+        },
+    })
+
+async def api_wallet(request):
+    """Return the authenticated Telegram user's real VXC balance."""
+    token = _bearer_token(request)
+    account = await asyncio.to_thread(_get_account_for_token, token) if token else None
+    if not account:
+        return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+
+    # The Telegram ID comes only from the server-side linked app account.
+    # Never accept a buyer/user ID supplied by the Mini App client.
+    telegram_user_id = account.get("telegram_user_id")
+    if not telegram_user_id:
+        return web.json_response({
+            "ok": False,
+            "error": "telegram_not_linked",
+            "message": "Сначала войди через Telegram.",
+        }, status=409)
+
+    users = await asyncio.to_thread(
+        db_select,
+        "users",
+        "id,username,first_name,balance,role",
+        {"id": int(telegram_user_id)},
+        1,
     )
+    if not users:
+        return web.json_response({"ok": False, "error": "telegram_user_not_found"}, status=404)
 
-def build_order_receipt(order):
-    store = get_store(order.get("store_id")) if order.get("store_id") else None
-    quantity = int(order.get("quantity", 1) or 1)
-    total = int(order.get("total_price", 0) or 0)
-    created_at = order.get("created_at")
-    date_text = "не указана"
-    if created_at:
-        try:
-            dt = datetime.fromisoformat(str(created_at).replace("Z", "+00:00"))
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            date_text = dt.astimezone(ZoneInfo("Asia/Omsk")).strftime("%d.%m.%Y %H:%M")
-        except Exception:
-            date_text = str(created_at)
-    store_name = store.get("name") if store else "Магазин удалён или не указан"
-    items = get_order_items(order.get("id"))
-    if items:
-        products_text = "\n".join(
-            f"• {item.get('product_name') or 'Товар'} ×{item.get('quantity', 1)} — "
-            f"{item.get('unit_price', 0)} VXC/шт. · {item.get('total_price', 0)} VXC"
-            for item in items
-        )
-    else:
-        unit_price = order.get("price")
-        if unit_price is None:
-            unit_price = total // max(quantity, 1)
-        products_text = (
-            f"• {order.get('product_name') or 'Товар'} ×{quantity} — {unit_price} VXC/шт."
-        )
-    return (
-        "🧾 ЭЛЕКТРОННЫЙ ЧЕК VEXMART\n\n"
-        f"🏪 Магазин: {store_name}\n"
-        f"📦 Состав заказа:\n{products_text}\n\n"
-        f"💰 Итого: {total} VXC\n"
-        f"📅 Дата заказа: {date_text}\n"
-        f"🆔 Заказ: #{order.get('id')}\n\n"
-        "Спасибо за покупку в VexMart!"
+    user = users[0]
+    try:
+        balance = int(user.get("balance", 0) or 0)
+    except (TypeError, ValueError):
+        balance = 0
+
+    return web.json_response({
+        "ok": True,
+        "wallet": {
+            "balance": balance,
+            "currency": "VXC",
+        },
+        "user": {
+            "telegram_user_id": int(telegram_user_id),
+            "username": user.get("username"),
+            "first_name": user.get("first_name"),
+            "role": user.get("role"),
+        },
+    })
+
+
+async def api_auth_logout(request):
+    token = _bearer_token(request)
+    if not token:
+        return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+    sessions = await asyncio.to_thread(
+        db_select, "app_sessions", filters_dict={"token_hash": _sha256(token)}, limit=1
     )
-
-async def buy_product(update, context, product_id):
-    query = update.callback_query
-    user_id = query.from_user.id
-    product = await asyncio.to_thread(get_product, product_id)
-    if not product:
-        await safe_query_answer(query, "Товар не найден.")
-        return
-    result = await asyncio.to_thread(db_rpc, 'checkout_vxc', {'p_buyer_id': user_id, 'p_product_items': [{'product_id': int(product_id), 'quantity': 1}], 'p_clear_cart': False})
-    if isinstance(result, list):
-        result = result[0] if result else None
-    if not isinstance(result, dict):
-        await safe_query_answer(query, "❌ Не удалось оформить покупку. Проверь баланс и попробуй ещё раз.", show_alert=True)
-        return
-    order_ids = result.get("order_ids") or []
-    await award_achievement(context.bot, user_id, "first_purchase")
-    await notify_order_sellers(context.bot, order_ids)
-    await safe_query_answer(query, "✅ Покупка оформлена!")
-    status_text = "Заказ передан продавцу." if product.get("store_id") and store_is_open(await asyncio.to_thread(get_store, product.get('store_id'))) else "Заказ сохранён в очереди магазина."
-    await query.edit_message_text(
-        "✅ Заказ оформлен!\n\n"
-        f"📦 {product.get('name')}\n"
-        f"💰 {product.get('price', 0)} VXC\n"
-        f"🧾 Номер заказа: #{order_ids[0] if order_ids else '—'}\n\n"
-        f"{status_text}",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("📦 Мои заказы", callback_data="buyer_orders")],
-            [InlineKeyboardButton("⬅️ В меню", callback_data="back_menu")],
-        ]),
+    if not sessions:
+        return web.json_response({"ok": True})
+    await asyncio.to_thread(
+        db_update,
+        "app_sessions",
+        {"revoked_at": _iso_utc(_utc_now())},
+        {"id": sessions[0]["id"]},
     )
+    return web.json_response({"ok": True})
 
-async def checkout_cart(update, context):
-    query = update.callback_query
-    user_id = query.from_user.id
-    cart_rows = await asyncio.to_thread(db_select, 'cart', filters_dict={'user_id': user_id})
-    if not cart_rows:
-        await safe_query_answer(query, "Корзина пуста.", show_alert=True)
-        await show_cart(update, context, acknowledge=False)
-        return
+async def api_auth_telegram_start(request):
+    if _auth_rate_limited(request, "telegram_start"):
+        return web.json_response({"ok": False, "error": "too_many_attempts"}, status=429)
 
-    result = await asyncio.to_thread(db_rpc, 'checkout_vxc', {'p_buyer_id': user_id, 'p_product_items': None, 'p_clear_cart': True})
-    if isinstance(result, list):
-        result = result[0] if result else None
-    if not isinstance(result, dict):
-        await safe_query_answer(query, "❌ Не удалось оформить заказ. Проверь баланс и наличие товаров.", show_alert=True)
-        return
+    application = request.app.get("telegram_application")
+    if not application:
+        return web.json_response({"ok": False, "error": "telegram_unavailable"}, status=503)
+    try:
+        bot_info = await application.bot.get_me()
+    except Exception as exc:
+        print(f"[AUTH TELEGRAM BOT INFO ERROR] {exc}")
+        return web.json_response({"ok": False, "error": "telegram_unavailable"}, status=503)
 
-    order_ids = result.get("order_ids") or []
-    await award_achievement(context.bot, user_id, "first_purchase")
-    await notify_order_sellers(context.bot, order_ids)
-    await safe_query_answer(query, "✅ Заказы оформлены!")
-    ids_text = ", ".join(f"#{x}" for x in order_ids) or "—"
-    await query.edit_message_text(
-        "✅ Корзина оформлена!\n\n"
-        f"📦 Заказов создано: {len(order_ids)}\n"
-        f"🧾 Номера заказов: {ids_text}\n"
-        f"💰 Списано: {result.get('total', 0)} VXC\n"
-        f"💳 Остаток: {result.get('new_balance', '—')} VXC",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("📦 Мои заказы", callback_data="buyer_orders")],
-            [InlineKeyboardButton("⬅️ В меню", callback_data="back_menu")],
-        ]),
+    challenge = secrets.token_urlsafe(24)
+    expires_at = _iso_utc(_utc_now() + timedelta(minutes=AUTH_CHALLENGE_MINUTES))
+    created = await asyncio.to_thread(
+        db_insert,
+        "telegram_login_challenges",
+        {
+            "challenge_hash": _sha256(challenge),
+            "expires_at": expires_at,
+        },
     )
+    if not created:
+        return web.json_response({"ok": False, "error": "challenge_creation_failed"}, status=500)
 
-async def buyer_orders(update, context):
-    query = update.callback_query
-    user_id = query.from_user.id
-    orders = await asyncio.to_thread(db_select, 'orders', filters_dict={'buyer_id': user_id}, order_by='created_at', ascending=False, limit=20)
-    if not orders:
-        await query.edit_message_text(
-            "📦 У тебя пока нет заказов.",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Назад", callback_data="back_menu")]]),
-        )
-        await safe_query_answer(query)
-        return
+    return web.json_response({
+        "ok": True,
+        "bot_link": f"https://t.me/{bot_info.username}?start=auth_{challenge}",
+        "expires_in": AUTH_CHALLENGE_MINUTES * 60,
+        "message": "Открой ссылку и подтверди вход в Telegram-боте, затем проверь статус.",
+    })
 
-    status_text = {
-        "pending": "⏳ Ожидает продавца",
-        "queued": "⏸ В очереди",
-        "accepted": "✅ Принят",
-        "delivered": "📬 Ожидает подтверждения",
-        "completed": "🎉 Выполнен",
-        "done": "🎉 Выполнен",
-        "rejected": "❌ Отклонён",
-        "cancelled": "❌ Отменён",
-    }
-    lines = ["📦 Мои заказы (последние 20):\n"]
-    buttons = []
-    for order in orders:
-        item_rows = await asyncio.to_thread(get_order_items, order.get('id'))
-        item_names = ", ".join(
-            f"{item.get('product_name') or 'Товар'} ×{item.get('quantity', 1)}"
-            for item in item_rows
-        ) if item_rows else (order.get("product_name") or "Товар")
-        lines.append(
-            f"#{order.get('id')} — {item_names} · "
-            f"{order.get('total_price', 0)} VXC · "
-            f"{status_text.get(order.get('status'), order.get('status'))}"
-        )
-        buttons.append([InlineKeyboardButton(
-            f"📦 Заказ #{order.get('id')}",
-            callback_data=f"buyer_order_{order.get('id')}",
-        )])
-    buttons.append([InlineKeyboardButton("⬅️ Назад", callback_data="back_menu")])
-    await query.edit_message_text("\n".join(lines)[:3900], reply_markup=InlineKeyboardMarkup(buttons))
-    await safe_query_answer(query)
+async def api_auth_telegram_status(request):
+    challenge = request.query.get("challenge", "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{20,100}", challenge):
+        return web.json_response({"ok": False, "error": "invalid_challenge"}, status=400)
 
-async def buyer_order_details(update, context, order_id):
-    query = update.callback_query
-    rows = await asyncio.to_thread(db_select, 'orders', filters_dict={'id': order_id, 'buyer_id': query.from_user.id}, limit=1)
+    rows = await asyncio.to_thread(
+        db_select,
+        "telegram_login_challenges",
+        filters_dict={"challenge_hash": _sha256(challenge)},
+        limit=1,
+    )
     if not rows:
-        await safe_query_answer(query, "Заказ не найден.", show_alert=True)
-        return
+        return web.json_response({"ok": False, "error": "challenge_not_found"}, status=404)
+    row = rows[0]
+    if row.get("consumed_at"):
+        return web.json_response({"ok": False, "error": "challenge_already_used"}, status=410)
+    expires = _parse_datetime(row.get("expires_at"))
+    if not expires or expires <= _utc_now():
+        return web.json_response({"ok": False, "error": "challenge_expired"}, status=410)
+    if not row.get("confirmed_at") or not row.get("telegram_user_id"):
+        return web.json_response({"ok": True, "confirmed": False})
 
-    order = rows[0]
-    status = order.get("status")
-    if status in {"completed", "done"}:
-        text = await asyncio.to_thread(build_order_receipt, order)
-    else:
-        status_names = {
-            "pending": "⏳ Ожидает продавца",
-            "queued": "⏸ Ожидает открытия магазина",
-            "accepted": "✅ Продавец принял заказ",
-            "delivered": "📬 Продавец отметил заказ доставленным. Подтверди получение.",
-            "rejected": "❌ Продавец отклонил заказ. VXC возвращены.",
-            "cancelled": "❌ Заказ отменён. VXC возвращены.",
-        }
-        text = (
-            f"📦 Заказ #{order_id}\n\n"
-            f"Состав заказа:\n{await asyncio.to_thread(order_items_text, order)}\n\n"
-            f"Сумма: {order.get('total_price', 0)} VXC\n"
-            f"Статус: {status_names.get(status, status)}"
+    telegram_id = int(row["telegram_user_id"])
+    accounts = await asyncio.to_thread(
+        db_select,
+        "app_accounts",
+        filters_dict={"telegram_user_id": telegram_id},
+        limit=1,
+    )
+    account = accounts[0] if accounts else None
+
+    if not account:
+        # Telegram-only account; keep Telegram bot's existing users table and balances intact.
+        created = await asyncio.to_thread(
+            db_insert,
+            "app_accounts",
+            {
+                "username": f"tg_{telegram_id}",
+                "username_normalized": f"tg_{telegram_id}",
+                "password_hash": None,
+                "telegram_user_id": telegram_id,
+            },
         )
-
-    buttons = []
-    if status in {"pending", "queued"}:
-        buttons.append([InlineKeyboardButton("❌ Отменить заказ", callback_data=f"buyer_cancel_order_{order_id}")])
-    if status == "delivered":
-        buttons.append([InlineKeyboardButton("✅ Подтвердить получение", callback_data=f"buyer_confirm_order_{order_id}")])
-    if status in {"completed", "done"}:
-        buttons.append([InlineKeyboardButton("🔄 Повторить заказ", callback_data=f"repeat_order_{order_id}")])
-    buttons.append([InlineKeyboardButton("⬅️ К заказам", callback_data="buyer_orders")])
-    await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(buttons))
-    await safe_query_answer(query)
-
-async def buyer_cancel_order(update, context, order_id):
-    query = update.callback_query
-    buyer_id = query.from_user.id
-    rows = await asyncio.to_thread(db_select, 'orders', filters_dict={'id': order_id, 'buyer_id': buyer_id}, limit=1)
-    if not rows:
-        await safe_query_answer(query, "Заказ не найден.", show_alert=True)
-        return
-    order = rows[0]
-    if order.get("status") not in {"pending", "queued"}:
-        await safe_query_answer(query, "Этот заказ уже нельзя отменить.", show_alert=True)
-        return
-
-    result = rpc_result_dict(await asyncio.to_thread(db_rpc, 'cancel_order', {'p_order_id': order_id, 'p_buyer_id': buyer_id}))
-    if not result:
-        await safe_query_answer(query, "Не удалось отменить заказ. Возможно, он уже обработан.", show_alert=True)
-        return
-
-    await safe_query_answer(query, f"Заказ отменён. Возвращено {result.get('refunded', order.get('total_price', 0))} VXC.", show_alert=True)
-    for member_id in await asyncio.to_thread(get_store_member_ids, order.get('store_id')):
-        await notify_user(context.bot, member_id, f"ℹ️ Покупатель отменил заказ #{order_id}.")
-    await buyer_order_details(update, context, order_id)
-
-async def buyer_confirm_order(update, context, order_id):
-    query = update.callback_query
-    buyer_id = query.from_user.id
-    rows = await asyncio.to_thread(db_select, 'orders', filters_dict={'id': order_id, 'buyer_id': buyer_id}, limit=1)
-    if not rows:
-        await safe_query_answer(query, "Заказ не найден.", show_alert=True)
-        return
-    order = rows[0]
-    if order.get("status") != "delivered":
-        await safe_query_answer(query, "Продавец ещё не отметил заказ доставленным.", show_alert=True)
-        return
-
-    result = rpc_result_dict(await asyncio.to_thread(db_rpc, 'confirm_order_receipt', {'p_order_id': order_id, 'p_buyer_id': buyer_id}))
-    if not result:
-        await safe_query_answer(query, "Не удалось подтвердить получение. Возможно, заказ уже обработан.", show_alert=True)
-        return
-
-    await asyncio.to_thread(increment_user_counter, buyer_id, 'purchase_count', 1)
-    await add_xp(context.bot, buyer_id, XP_PURCHASE, "purchase")
-    seller_id = order.get("seller_id")
-    if seller_id:
-        await add_xp(context.bot, seller_id, XP_SALE, "sale")
-        await notify_user(context.bot, seller_id, f"🎉 Покупатель подтвердил получение заказа #{order_id}. Продажа засчитана!")
-
-    await safe_query_answer(query, "🎉 Получение подтверждено!", show_alert=True)
-    await buyer_order_details(update, context, order_id)
-
-async def repeat_order(update, context, order_id):
-    query = update.callback_query
-    rows = await asyncio.to_thread(db_select, 'orders', filters_dict={'id': order_id, 'buyer_id': query.from_user.id}, limit=1)
-    if not rows or rows[0].get("status") not in {"completed", "done"}:
-        await safe_query_answer(query, "Повторить можно только выполненный заказ.", show_alert=True)
-        return
-
-    order = rows[0]
-    items = await asyncio.to_thread(get_order_items, order_id)
-    if not items:
-        items = [{
-            "product_id": order.get("product_id"),
-            "quantity": order.get("quantity", 1),
-            "product_name": order.get("product_name"),
-        }]
-
-    added = 0
-    for item in items:
-        product = await asyncio.to_thread(get_product, item.get('product_id')) if item.get("product_id") else None
-        if not product:
-            continue
-        quantity = max(1, min(int(item.get("quantity", 1) or 1), 99))
-        existing = await asyncio.to_thread(db_select, 'cart', filters_dict={'user_id': query.from_user.id, 'product_id': product['id']}, limit=1)
-        if existing:
-            old_quantity = int(existing[0].get("quantity", 0) or 0)
-            new_quantity = min(99, old_quantity + quantity)
-            await asyncio.to_thread(db_update, 'cart', {'quantity': new_quantity}, {'id': existing[0]['id']})
+        if not created:
+            # If two polls raced, re-read the account before returning an error.
+            accounts = await asyncio.to_thread(
+                db_select,
+                "app_accounts",
+                filters_dict={"telegram_user_id": telegram_id},
+                limit=1,
+            )
+            account = accounts[0] if accounts else None
         else:
-            await asyncio.to_thread(db_insert, 'cart', {'user_id': query.from_user.id, 'product_id': product['id'], 'quantity': quantity})
-        added += 1
+            account = created[0]
 
-    if not added:
-        await safe_query_answer(query, "Товары из этого заказа больше недоступны.", show_alert=True)
-        return
-    await safe_query_answer(query, f"Добавлено товаров в корзину: {added}")
-    await show_cart(update, context, acknowledge=False)
+    if not account:
+        return web.json_response({"ok": False, "error": "telegram_account_failed"}, status=500)
 
-async def seller_orders(update, context, acknowledge=True):
-    query = update.callback_query
-    user_id = query.from_user.id
-    stores = await asyncio.to_thread(get_user_stores, user_id)
-    store_ids = {store["id"] for store in stores}
+    token = await asyncio.to_thread(_create_app_session, account["id"])
+    if not token:
+        return web.json_response({"ok": False, "error": "session_creation_failed"}, status=500)
 
-    if not store_ids:
-        await query.edit_message_text(
-            "🏪 У тебя нет магазина.",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Назад", callback_data="seller_menu")]]),
-        )
-        if acknowledge:
-            await safe_query_answer(query)
-        return
-
-    all_orders = await asyncio.to_thread(db_select, 'orders', order_by='created_at', ascending=False)
-    orders = [order for order in all_orders if order.get("store_id") in store_ids]
-    if not orders:
-        await query.edit_message_text(
-            "🛒 Заказов пока нет.",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Назад", callback_data="seller_menu")]]),
-        )
-        if acknowledge:
-            await safe_query_answer(query)
-        return
-
-    status_text = {
-        "pending": "⏳ Ожидает принятия",
-        "queued": "⏸ В очереди",
-        "accepted": "✅ Принят — ожидает доставки",
-        "delivered": "📬 Ожидает подтверждения покупателя",
-        "completed": "🎉 Завершён",
-        "done": "🎉 Завершён",
-        "rejected": "❌ Отклонён",
-        "cancelled": "❌ Отменён",
-    }
-    lines = ["🛒 Заказы магазина:\n"]
-    buttons = []
-    for order in orders:
-        item_rows = await asyncio.to_thread(get_order_items, order.get('id'))
-        names = ", ".join(
-            f"{item.get('product_name') or 'Товар'} ×{item.get('quantity', 1)}"
-            for item in item_rows
-        ) if item_rows else (order.get("product_name") or "Товар")
-        lines.append(
-            f"#{order.get('id')} — {names}\n"
-            f"💰 {order.get('total_price', 0)} VXC\n"
-            f"Статус: {status_text.get(order.get('status'), order.get('status'))}\n"
-        )
-        buttons.append([InlineKeyboardButton(
-            f"📦 Заказ #{order.get('id')}",
-            callback_data=f"seller_order_{order['id']}",
-        )])
-    buttons.append([InlineKeyboardButton("⬅️ Назад", callback_data="seller_menu")])
-    await query.edit_message_text("\n".join(lines)[:3900], reply_markup=InlineKeyboardMarkup(buttons))
-    if acknowledge:
-        await safe_query_answer(query)
-
-async def seller_order_details(update, context, order_id, acknowledge=True):
-    query = update.callback_query
-    user_id = query.from_user.id
-    orders = await asyncio.to_thread(db_select, 'orders', filters_dict={'id': order_id}, limit=1)
-    if not orders:
-        await safe_query_answer(query, "Заказ не найден.", show_alert=True)
-        return
-
-    order = orders[0]
-    store_id = order.get("store_id")
-    if not store_id or not await asyncio.to_thread(is_store_member, user_id, store_id):
-        await safe_query_answer(query, "Нет доступа.", show_alert=True)
-        return
-
-    buyer = await asyncio.to_thread(get_user, order.get('buyer_id') or order.get('user_id'))
-    buyer_name = (buyer or {}).get("first_name") or (buyer or {}).get("username") or "Покупатель"
-    status = order.get("status", "pending")
-    status_names = {
-        "pending": "⏳ Ожидает принятия",
-        "queued": "⏸ Магазин закрыт — заказ в очереди",
-        "accepted": "✅ Принят, ожидает доставки",
-        "delivered": "📬 Доставлен, ждёт подтверждения покупателя",
-        "completed": "🎉 Завершён",
-        "done": "🎉 Завершён (старый статус)",
-        "rejected": "❌ Отклонён",
-        "cancelled": "❌ Отменён покупателем",
-    }
-    text = (
-        f"📦 Заказ #{order.get('id')}\n\n"
-        f"Состав заказа:\n{await asyncio.to_thread(order_items_text, order)}\n\n"
-        f"Сумма: {order.get('total_price', 0)} VXC\n"
-        f"Покупатель: {buyer_name}\n"
-        f"Статус: {status_names.get(status, status)}"
+    await asyncio.to_thread(
+        db_update,
+        "telegram_login_challenges",
+        {"consumed_at": _iso_utc(_utc_now())},
+        {"id": row["id"]},
     )
+    return web.json_response({
+        "ok": True,
+        "confirmed": True,
+        "token": token,
+        "expires_in": AUTH_SESSION_DAYS * 24 * 60 * 60,
+        "account": {
+            "id": account["id"],
+            "username": account["username"],
+            "telegram_linked": True,
+        },
+    })
 
-    buttons = []
-    if status == "queued":
-        buttons.append([InlineKeyboardButton("⏸ Ожидает открытия магазина", callback_data="noop")])
-    elif status == "pending":
-        buttons.append([
-            InlineKeyboardButton("✅ Принять", callback_data=f"accept_order_{order_id}"),
-            InlineKeyboardButton("❌ Отклонить", callback_data=f"cancel_order_{order_id}"),
-        ])
-    elif status == "accepted":
-        buttons.append([InlineKeyboardButton("📦 Отметить доставку", callback_data=f"complete_order_{order_id}")])
-    buttons.append([InlineKeyboardButton("⬅️ Заказы", callback_data="seller_orders")])
-
-    await query.edit_message_text(text[:3900], reply_markup=InlineKeyboardMarkup(buttons))
-    if acknowledge:
-        await safe_query_answer(query)
-
-async def accept_order(update, context, order_id):
-    query = update.callback_query
-    user_id = query.from_user.id
-    orders = await asyncio.to_thread(db_select, 'orders', filters_dict={'id': order_id}, limit=1)
-    if not orders:
-        await safe_query_answer(query, "Заказ не найден.", show_alert=True)
-        return
-    order = orders[0]
-    if not await asyncio.to_thread(is_store_member, user_id, order.get('store_id')):
-        await safe_query_answer(query, "Нет доступа.", show_alert=True)
-        return
-    if order.get("status") != "pending":
-        await safe_query_answer(query, "Заказ уже обработан.", show_alert=True)
-        return
-
-    store = await asyncio.to_thread(get_store, order.get('store_id'))
-    seller_id = order.get("seller_id") or (store or {}).get("owner_id")
-    if not seller_id:
-        await safe_query_answer(query, "Не удалось определить владельца магазина.", show_alert=True)
-        return
-    result = rpc_result_dict(await asyncio.to_thread(db_rpc, 'accept_order', {'p_order_id': order_id, 'p_seller_id': seller_id}))
-    if not result:
-        await safe_query_answer(query, "Не удалось принять заказ. Возможно, он уже обработан.", show_alert=True)
-        return
-
-    await safe_query_answer(query, "✅ Заказ принят!")
-    await seller_order_details(update, context, order_id, acknowledge=False)
-    buyer_id = order.get("buyer_id") or order.get("user_id")
-    await notify_user(context.bot, buyer_id, f"✅ Продавец принял твой заказ #{order_id}!\n\n{await asyncio.to_thread(order_items_text, order)}")
-
-async def cancel_order(update, context, order_id):
-    """Отклонение продавцом с атомарным возвратом VXC в SQL."""
-    query = update.callback_query
-    user_id = query.from_user.id
-    orders = await asyncio.to_thread(db_select, 'orders', filters_dict={'id': order_id}, limit=1)
-    if not orders:
-        await safe_query_answer(query, "Заказ не найден.", show_alert=True)
-        return
-    order = orders[0]
-    if not await asyncio.to_thread(is_store_member, user_id, order.get('store_id')):
-        await safe_query_answer(query, "Нет доступа.", show_alert=True)
-        return
-    if order.get("status") != "pending":
-        await safe_query_answer(query, "Можно отклонить только ожидающий заказ.", show_alert=True)
-        return
-
-    store = await asyncio.to_thread(get_store, order.get('store_id'))
-    seller_id = order.get("seller_id") or (store or {}).get("owner_id")
-    if not seller_id:
-        await safe_query_answer(query, "Не удалось определить владельца магазина.", show_alert=True)
-        return
-    result = rpc_result_dict(await asyncio.to_thread(db_rpc, 'reject_order', {'p_order_id': order_id, 'p_seller_id': seller_id}))
-    if not result:
-        await safe_query_answer(query, "Не удалось отклонить заказ. Возможно, он уже обработан.", show_alert=True)
-        return
-
-    buyer_id = order.get("buyer_id") or order.get("user_id")
-    await notify_user(
-        context.bot,
-        buyer_id,
-        f"❌ Твой заказ #{order_id} отклонён продавцом.\n"
-        f"💰 Возвращено: {result.get('refunded', order.get('total_price', 0))} VXC\n\n"
-        f"{await asyncio.to_thread(order_items_text, order)}",
-    )
-    await safe_query_answer(query, "❌ Заказ отклонён, VXC возвращены.")
-    await seller_orders(update, context, acknowledge=False)
-
-async def complete_order(update, context, order_id):
-    """Старое имя callback сохранено; теперь действие только отмечает доставку."""
-    query = update.callback_query
-    user_id = query.from_user.id
-    orders = await asyncio.to_thread(db_select, 'orders', filters_dict={'id': order_id}, limit=1)
-    if not orders:
-        await safe_query_answer(query, "Заказ не найден.", show_alert=True)
-        return
-    order = orders[0]
-    if not await asyncio.to_thread(is_store_member, user_id, order.get('store_id')):
-        await safe_query_answer(query, "Нет доступа.", show_alert=True)
-        return
-    if order.get("status") != "accepted":
-        await safe_query_answer(query, "Сначала продавец должен принять заказ.", show_alert=True)
-        return
-
-    store = await asyncio.to_thread(get_store, order.get('store_id'))
-    seller_id = order.get("seller_id") or (store or {}).get("owner_id")
-    if not seller_id:
-        await safe_query_answer(query, "Не удалось определить владельца магазина.", show_alert=True)
-        return
-    result = rpc_result_dict(await asyncio.to_thread(db_rpc, 'mark_order_delivered', {'p_order_id': order_id, 'p_seller_id': seller_id}))
-    if not result:
-        await safe_query_answer(query, "Не удалось отметить доставку. Возможно, заказ уже обработан.", show_alert=True)
-        return
-
-    buyer_id = order.get("buyer_id") or order.get("user_id")
-    await notify_user(
-        context.bot,
-        buyer_id,
-        f"📬 Продавец отметил заказ #{order_id} доставленным.\n\n"
-        f"Проверь заказ и подтверди получение в разделе «Мои заказы».\n"
-        f"{await asyncio.to_thread(order_items_text, order)}",
-    )
-    await safe_query_answer(query, "📬 Доставка отмечена. Ждём подтверждения покупателя.")
-    await seller_order_details(update, context, order_id, acknowledge=False)
-
-async def my_store(
-    update,
-    context,
-):
-    query = update.callback_query
-    user_id = query.from_user.id
-
-    store = await asyncio.to_thread(get_owned_store, user_id)
-
-    if not store:
-        store = await asyncio.to_thread(get_user_store, user_id)
-
-    if not store:
-        await query.edit_message_text(
-            "🏪 У тебя пока нет магазина.",
-            reply_markup=InlineKeyboardMarkup(
-                [[
-                    InlineKeyboardButton(
-                        "⬅️ Назад",
-                        callback_data="seller_menu",
-                    )
-                ]]
-            ),
-        )
-
-        await safe_query_answer(query)
-        return
-
-    store_id = store["id"]
-    owner = store.get("owner_id") == user_id
-
-    members = await asyncio.to_thread(get_store_member_ids, store_id)
-
-    rating, count = await asyncio.to_thread(get_store_rating, store_id)
-
-    rating_text = (
-        f"⭐ {rating:.1f}/5 ({count})"
-        if rating is not None
-        else "⭐ Нет оценок"
-    )
-
-    text = (
-        f"🏪 {store.get('name')}\n\n"
-        f"{store.get('description') or 'Описание отсутствует.'}\n\n"
-        f"👥 Продавцов: {len(members)}\n"
-        f"{rating_text}\n"
-        f"Статус: {store_status_text(store)}"
-    )
-
-    if store.get("address"):
-        text += (
-            f"\n📍 {store.get('address')}"
-        )
-
-    buttons = [
-        [
-            InlineKeyboardButton("📊 Статистика магазина", callback_data="store_stats"),
-            InlineKeyboardButton("💬 Вопросы покупателей", callback_data="seller_questions"),
-        ],
-        [
-            InlineKeyboardButton(
-                "👥 Продавцы",
-                callback_data=(
-                    f"store_sellers_{store_id}"
-                ),
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "📦 Товары магазина",
-                callback_data=(
-                    f"store_{store_id}"
-                ),
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "➕ Добавить продавца",
-                callback_data="add_seller",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "📨 Запросы",
-                callback_data="seller_requests",
-            )
-        ],
-    ]
-
-    if owner:
-        if store_is_open(store):
-            buttons.append([
-                InlineKeyboardButton(
-                    "🔴 Закрыть магазин",
-                    callback_data=f"close_store_{store_id}",
-                )
-            ])
-        else:
-            buttons.append([
-                InlineKeyboardButton(
-                    "🟢 Открыть магазин",
-                    callback_data=f"open_store_{store_id}",
-                )
-            ])
-
-        buttons.append(
-            [
-                InlineKeyboardButton(
-                    "✏️ Редактировать магазин",
-                    callback_data="edit_store",
-                )
-            ]
-        )
-
-        buttons.append(
-            [
-                InlineKeyboardButton(
-                    "🗑️ Удалить магазин",
-                    callback_data="delete_store",
-                )
-            ]
-        )
-
-    buttons.append(
-        [
-            InlineKeyboardButton(
-                "⬅️ Назад",
-                callback_data="seller_menu",
-            )
-        ]
-    )
-
-    await query.edit_message_text(
-        text,
-        reply_markup=InlineKeyboardMarkup(
-            buttons
-        ),
-    )
-
-    await safe_query_answer(query)
-
-async def store_sellers(
-    update,
-    context,
-    store_id,
-):
-    query = update.callback_query
-
-    store = await asyncio.to_thread(get_store, store_id)
-
-    if not store:
-        await safe_query_answer(
-            query,
-            "Магазин не найден.",
-        )
-        return
-
-    if not await asyncio.to_thread(is_store_member, query.from_user.id, store_id):
-        await safe_query_answer(
-            query,
-            "Нет доступа.",
-        )
-        return
-
-    text = (
-        f"👥 Продавцы магазина "
-        f"«{store.get('name')}»:\n\n"
-    )
-
-    for member_id in await asyncio.to_thread(get_store_member_ids, store_id):
-        member = await asyncio.to_thread(get_user, member_id)
-
-        if not member:
-            continue
-
-        name = (
-            member.get("first_name")
-            or "Без имени"
-        )
-
-        username = member.get(
-            "username"
-        )
-
-        if username:
-            name += f" (@{username})"
-
-        if member_id == store.get(
-            "owner_id"
-        ):
-            text += (
-                f"👑 {name} — владелец\n"
-            )
-        else:
-            text += (
-                f"👤 {name}\n"
-            )
-
-    await query.edit_message_text(
-        text,
-        reply_markup=InlineKeyboardMarkup(
-            [[
-                InlineKeyboardButton(
-                    "⬅️ Назад",
-                    callback_data="my_store",
-                )
-            ]]
-        ),
-    )
-
-    await safe_query_answer(query)
-
-async def store_stats(update, context):
-    query = update.callback_query
-    stores = await asyncio.to_thread(get_user_stores, query.from_user.id)
-    if not stores:
-        await safe_query_answer(query, "У тебя нет магазина.", show_alert=True)
-        return
-    store_ids = {int(store["id"]) for store in stores}
-    all_orders = await asyncio.to_thread(db_select, 'orders', order_by='created_at', ascending=False)
-    orders = [order for order in all_orders if order.get("store_id") in store_ids]
-    completed = [order for order in orders if order.get("status") == "completed"]
-    waiting = [order for order in orders if order.get("status") in {"pending", "queued", "accepted"}]
-    cancelled = [order for order in orders if order.get("status") == "cancelled"]
-    revenue = sum(int(order.get("total_price", 0) or 0) for order in completed)
-    popular = {}
-    for order in completed:
-        name = order.get("product_name") or "Товар"
-        popular[name] = popular.get(name, 0) + int(order.get("quantity", 1) or 1)
-    top = sorted(popular.items(), key=lambda item: item[1], reverse=True)[:5]
-    store_names = ", ".join(store.get("name", "Магазин") for store in stores)
-    lines = [
-        "📊 Статистика магазина\n",
-        f"🏪 Магазины: {store_names}",
-        f"🛒 Всего заказов: {len(orders)}",
-        f"🎉 Выполнено: {len(completed)}",
-        f"⏳ В работе: {len(waiting)}",
-        f"❌ Отменено: {len(cancelled)}",
-        f"💰 Выручка: {revenue} VXC",
-        "\n🔥 Популярные товары:",
-    ]
-    if top:
-        for index, (name, quantity) in enumerate(top, 1):
-            lines.append(f"{index}. {name[:45]} — {quantity} шт.")
-    else:
-        lines.append("Пока нет завершённых продаж.")
-    await query.edit_message_text(
-        "\n".join(lines)[:3900],
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ В мой магазин", callback_data="my_store")]]),
-    )
-    await safe_query_answer(query)
-
-async def show_tasks(
-    update,
-    context,
-):
-    query = update.callback_query
-    user_id = query.from_user.id
-
-    tasks = await asyncio.to_thread(db_select, 'tasks', filters_dict={'user_id': user_id})
-
-    if not tasks:
-        default_tasks = [
-            ("Посетить VexMart", 15),
-            ("Совершить покупку", 50),
-            ("Оставить отзыв", 30),
-            ("Открыть магазин", 100),
-        ]
-
-        for task_name, reward in default_tasks:
-            await asyncio.to_thread(db_insert, 'tasks', {'user_id': user_id, 'task': task_name, 'reward': reward, 'completed': False})
-
-        tasks = await asyncio.to_thread(db_select, 'tasks', filters_dict={'user_id': user_id})
-
-    # Миграция старого задания 0.43, которое нельзя было проверить
-    # по данным сервера. Теперь оно становится проверяемым.
-    for task in tasks:
-        if str(task.get("task", "")).strip().lower() == "посмотреть товар":
-            await asyncio.to_thread(db_update, 'tasks', {'task': 'Совершить покупку'}, {'id': task.get('id')})
-            task["task"] = "Совершить покупку"
-
-    text = "📋 Задания:\n\n"
-    buttons = []
-
-    for task in tasks:
-        completed = bool(task.get("completed"))
-        mark = "✅" if completed else "⬜"
-        text += (
-            f"{mark} {task.get('task')}\n"
-            f"💰 Награда: {task.get('reward', 0)} VXC\n\n"
-        )
-
-        if not completed:
-            buttons.append([
-                InlineKeyboardButton(
-                    f"🎁 Получить награду #{task.get('id')}",
-                    callback_data=f"claim_task_{task.get('id')}",
-                )
-            ])
-
-    buttons.append([
-        InlineKeyboardButton(
-            "⬅️ Назад",
-            callback_data="back_menu",
-        )
-    ])
-
-    await query.edit_message_text(
-        text[:4000],
-        reply_markup=InlineKeyboardMarkup(buttons),
-    )
-    await safe_query_answer(query)
-
-async def create_store_start(update, context):
-    query = update.callback_query
-    user_id = query.from_user.id
-    existing = await asyncio.to_thread(get_owned_store, user_id)
-
-    if existing:
-        await asyncio.to_thread(set_role, user_id, 'seller')
-        await query.edit_message_text(
-            "🏪 У тебя уже есть магазин.",
-            reply_markup=seller_menu(user_id),
-        )
-        await safe_query_answer(query)
-        return
-
-    context.user_data["creating_store"] = True
-    await query.edit_message_text(
-        "🏪 Создание магазина\n\n"
-        "Напиши название магазина:"
-    )
-    await safe_query_answer(query)
-
-async def process_create_store(update, context):
-    if not context.user_data.get("creating_store"):
+async def confirm_telegram_auth_start(update, context, payload):
+    """Confirm a one-time app login challenge from a Telegram deep link."""
+    challenge = payload[len("auth_"):]
+    if not re.fullmatch(r"[A-Za-z0-9_-]{20,100}", challenge):
         return False
 
-    context.user_data.pop("creating_store", None)
-    user_id = update.effective_user.id
-    name = update.message.text.strip()
-
-    if not name:
-        await update.message.reply_text(
-            "❌ Название не может быть пустым."
-        )
+    rows = await asyncio.to_thread(
+        db_select,
+        "telegram_login_challenges",
+        filters_dict={"challenge_hash": _sha256(challenge)},
+        limit=1,
+    )
+    if not rows:
+        await update.message.reply_text("❌ Ссылка входа не найдена или уже недействительна.")
         return True
 
-    created = await asyncio.to_thread(db_insert, 'stores', {'owner_id': user_id, 'name': name[:100], 'description': '', 'status': 'open'})
-
-    if not created:
-        await update.message.reply_text(
-            "❌ Не удалось создать магазин."
-        )
+    row = rows[0]
+    expires = _parse_datetime(row.get("expires_at"))
+    if row.get("consumed_at") or not expires or expires <= _utc_now():
+        await update.message.reply_text("⌛ Ссылка входа истекла. Вернись в приложение и запроси новую.")
         return True
 
-    await asyncio.to_thread(set_role, user_id, 'seller')
-    await add_xp(
-        context.bot,
-        user_id,
-        XP_STORE_CREATE,
-        "store_create",
+    # Telegram supplies the identity; never trust an ID sent by the app.
+    telegram_user = update.effective_user
+    await asyncio.to_thread(ensure_user, telegram_user)
+    await asyncio.to_thread(
+        db_update,
+        "telegram_login_challenges",
+        {
+            "telegram_user_id": telegram_user.id,
+            "confirmed_at": _iso_utc(_utc_now()),
+        },
+        {"id": row["id"]},
     )
-    await award_achievement(
-        context.bot,
-        user_id,
-        "first_store",
-    )
-
     await update.message.reply_text(
-        "🎉 Магазин создан!",
-        reply_markup=seller_menu(user_id),
+        "✅ Вход в VexMart подтверждён!\n\n"
+        "Вернись в приложение — оно завершит вход автоматически."
     )
     return True
 
-async def become_seller(
-    update,
-    context,
-):
-    query = update.callback_query
+async def health(request):
+    return web.Response(
+        text=f"VexMart {VERSION} is alive!"
+    )
 
-    user_id = query.from_user.id
+@web.middleware
+async def api_cors_middleware(request, handler):
+    """Allow the read-only catalog API to be called from Expo web preview."""
+    if request.method == "OPTIONS":
+        response = web.Response(status=204)
+    else:
+        response = await handler(request)
 
-    stores = await asyncio.to_thread(get_user_stores, user_id)
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+    return response
 
-    if stores:
-        await asyncio.to_thread(set_role, user_id, 'seller')
+async def api_stores(request):
+    """Return public store-card fields only; do not expose exact location data."""
+    stores = await asyncio.to_thread(
+        db_select,
+        "stores",
+        "id,name,description,status,created_at",
+        None,
+        100,
+        "created_at",
+        False,
+    )
+    return web.json_response({
+        "ok": True,
+        "count": len(stores),
+        "stores": stores,
+    })
 
-        await query.edit_message_text(
-            "💼 Ты уже являешься продавцом.\n\n"
-            "Переключаю тебя в меню продавца.",
-            reply_markup=seller_menu(
-                user_id
-            ),
+async def api_store_products(request):
+    try:
+        store_id = int(request.match_info["store_id"])
+        if store_id < 1:
+            raise ValueError
+    except (TypeError, ValueError):
+        return web.json_response(
+            {"ok": False, "error": "invalid_store_id"},
+            status=400,
         )
 
-        await safe_query_answer(query)
-        return
-
-    await query.edit_message_text(
-        "💼 Чтобы стать продавцом магазина, "
-        "открой магазин и отправь запрос "
-        "«Запроситься в продавцы».\n\n"
-        "После одобрения владельцем магазина "
-        "ты автоматически станешь продавцом.",
-        reply_markup=InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton(
-                        "🏪 Магазины",
-                        callback_data="stores",
-                    )
-                ],
-                [
-                    InlineKeyboardButton(
-                        "⬅️ Назад",
-                        callback_data="back_menu",
-                    )
-                ],
-            ]
-        ),
+    stores = await asyncio.to_thread(
+        db_select,
+        "stores",
+        "id,name,status",
+        {"id": store_id},
+        1,
     )
-
-    await safe_query_answer(query)
-
-async def switch_buyer(
-    update,
-    context,
-):
-    query = update.callback_query
-
-    await asyncio.to_thread(set_role, query.from_user.id, 'buyer')
-
-    await query.edit_message_text(
-        "🛍 Ты переключён в режим покупателя.",
-        reply_markup=buyer_menu(
-            query.from_user.id
-        ),
-    )
-
-    await safe_query_answer(query)
-
-async def show_seller_menu(
-    update,
-    context,
-):
-    query = update.callback_query
-
-    user_id = query.from_user.id
-
-    user = await asyncio.to_thread(get_user, user_id)
-
-    if not user:
-        user = await asyncio.to_thread(ensure_user, query.from_user)
-
-    await query.edit_message_text(
-        "💼 Меню продавца",
-        reply_markup=seller_menu(
-            user_id
-        ),
-    )
-
-    await safe_query_answer(query)
-
-async def my_products(
-    update,
-    context,
-):
-    query = update.callback_query
-
-    user_id = query.from_user.id
-
-    stores = await asyncio.to_thread(get_user_stores, user_id)
-
     if not stores:
-        await query.edit_message_text(
-            "📦 У тебя нет магазина.",
-            reply_markup=InlineKeyboardMarkup(
-                [[
-                    InlineKeyboardButton(
-                        "⬅️ Назад",
-                        callback_data="seller_menu",
-                    )
-                ]]
-            ),
+        return web.json_response(
+            {"ok": False, "error": "store_not_found"},
+            status=404,
         )
 
-        await safe_query_answer(query)
-        return
+    products = await asyncio.to_thread(
+        db_select,
+        "products",
+        "id,name,description,price,store_id,cashback,created_at,category_id",
+        {"store_id": store_id},
+        100,
+        "created_at",
+        False,
+    )
+    return web.json_response({
+        "ok": True,
+        "store": stores[0],
+        "count": len(products),
+        "products": products,
+    })
 
-    store_ids = {
-        store["id"]
-        for store in stores
-    }
+async def api_options(request):
+    return web.Response(status=204)
 
-    products = await asyncio.to_thread(db_select, 'products')
-
-    products = [
-        p
-        for p in products
-        if p.get("store_id")
-        in store_ids
-    ]
-
-    if not products:
-        await query.edit_message_text(
-            "📦 Товаров пока нет.",
-            reply_markup=InlineKeyboardMarkup(
-                [[
-                    InlineKeyboardButton(
-                        "⬅️ Назад",
-                        callback_data="seller_menu",
-                    )
-                ]]
-            ),
+async def start_web_server(
+    application,
+):
+    port = int(
+        os.getenv(
+            "PORT",
+            "10000",
         )
-
-        await safe_query_answer(query)
-        return
-
-    text = "📦 Твои товары:\n\n"
-    buttons = []
-
-    for product in products:
-        text += (
-            f"{product_title(product)}\n"
-            f"💰 {product.get('price', 0)} VXC\n"
-            f"🗂 Категория: {await asyncio.to_thread(category_name, product) or 'нет'}\n\n"
-        )
-
-        buttons.append(
-            [
-                InlineKeyboardButton(
-                    f"✏️ {product.get('name')}",
-                    callback_data=(
-                        f"edit_product_{product['id']}"
-                    ),
-                ),
-                InlineKeyboardButton(
-                    "🗑️",
-                    callback_data=(
-                        f"delete_product_"
-                        f"{product['id']}"
-                    ),
-                ),
-            ]
-        )
-
-    buttons.append(
-        [
-            InlineKeyboardButton(
-                "⬅️ Назад",
-                callback_data="seller_menu",
-            )
-        ]
     )
 
+    app = web.Application(middlewares=[api_cors_middleware])
+    app["telegram_application"] = application
+
+    app.router.add_get(
+        "/",
+        health,
+    )
+
+    app.router.add_get(
+        "/health",
+        health,
+    )
+    app.router.add_get("/api/stores", api_stores)
+
+    # Authentication API. Secrets stay on the server; only token hashes are stored.
+    app.router.add_post("/api/auth/register", api_auth_register)
+    app.router.add_post("/api/auth/login", api_auth_login)
+    app.router.add_get("/api/auth/me", api_auth_me)
+    app.router.add_get("/api/wallet", api_wallet)
+    app.router.add_post("/api/auth/logout", api_auth_logout)
+    app.router.add_post("/api/auth/telegram/start", api_auth_telegram_start)
+    app.router.add_get("/api/auth/telegram/status", api_auth_telegram_status)
+    app.router.add_get(
+        "/api/stores/{store_id}/products",
+        api_store_products,
+    )
+    app.router.add_route("OPTIONS", "/{tail:.*}", api_options)
+
+    runner = web.AppRunner(app)
+
+    await runner.setup()
+
+    site = web.TCPSite(
+        runner,
+        "0.0.0.0",
+        port,
+    )
+
+    await site.start()
+
+    application.bot_data[
+        "web_runner"
+    ] = runner
+
+    print(
+        f"[WEB] Health server started "
+        f"on port {port}"
+    )
+
+    await start_keep_alive(application)
+    await start_salary_scheduler(application)
+
+async def stop_web_server(
+    application,
+):
+    runner = application.bot_data.get(
+        "web_runner"
+    )
+
+    if runner:
+        try:
+            await runner.cleanup()
+
+        except Exception as e:
+            print(
+                f"[WEB CLEANUP ERROR] {e}"
+            )
+
+    await stop_keep_alive(application)
+    await stop_salary_scheduler(application)
+
+async def error_handler(
+    update,
+    context,
+):
+    print(
+        "[BOT ERROR]",
+        context.error,
+    )
+
+async def admin_test_purchase_menu(update, context):
+    """Показывает товары для безопасной имитации покупки (только чтение)."""
+    query = update.callback_query
+    user = query.from_user if query else update.effective_user
+    if not user or not is_admin(user.id):
+        if query:
+            await safe_query_answer(query, "⛔ Нет доступа.", show_alert=True)
+        elif update.effective_message:
+            await update.effective_message.reply_text("⛔ Нет доступа.")
+        return
+
+    try:
+        products = await asyncio.wait_for(
+            asyncio.to_thread(
+                db_select,
+                "products",
+                order_by="id",
+                ascending=False,
+                limit=10,
+            ),
+            timeout=15,
+        )
+    except Exception as exc:
+        products = None
+        error_text = f"{type(exc).__name__}: {str(exc)[:160]}"
+
+    if products is None:
+        text = "🧪 Тестовая покупка\n\n❌ Не удалось получить список товаров.\n" + error_text
+        buttons = [[InlineKeyboardButton("⬅️ К диагностике", callback_data="admin_diagnostics")]]
+    elif not products:
+        text = "🧪 Тестовая покупка\n\nВ каталоге пока нет товаров для проверки."
+        buttons = [[InlineKeyboardButton("⬅️ К диагностике", callback_data="admin_diagnostics")]]
+    else:
+        text = (
+            "🧪 Тестовая покупка — безопасный режим\n\n"
+            "Выбери товар. Бот проверит профиль покупателя, цену, баланс и магазин.\n"
+            "Реальный заказ не создаётся, VXC не списываются."
+        )
+        buttons = []
+        for product in products:
+            try:
+                product_id = int(product.get("id"))
+                price = int(product.get("price", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            name = str(product.get("name") or "Товар")[:35]
+            buttons.append([InlineKeyboardButton(
+                f"📦 {name} · {price} VXC",
+                callback_data=f"admin_test_purchase_product_{product_id}",
+            )])
+        buttons.append([InlineKeyboardButton("⬅️ К диагностике", callback_data="admin_diagnostics")])
+
+    markup = InlineKeyboardMarkup(buttons)
+    if query:
+        await query.edit_message_text(text[:4000], reply_markup=markup)
+        await safe_query_answer(query)
+    elif update.effective_message:
+        await update.effective_message.reply_text(text[:4000], reply_markup=markup)
+
+
+async def admin_test_purchase_run(update, context, product_id):
+    """Read-only dry-run: проверяет условия покупки, не вызывая checkout RPC."""
+    query = update.callback_query
+    user_id = query.from_user.id
+    if not is_admin(user_id):
+        await safe_query_answer(query, "⛔ Нет доступа.", show_alert=True)
+        return
+
+    try:
+        product_id = int(product_id)
+        buyer, product = await asyncio.gather(
+            asyncio.to_thread(get_user, user_id),
+            asyncio.to_thread(get_product, product_id),
+        )
+        store = None
+        if product and product.get("store_id"):
+            store = await asyncio.to_thread(get_store, product.get("store_id"))
+    except Exception as exc:
+        await query.edit_message_text(
+            "🧪 Тестовая покупка\n\n"
+            f"❌ Ошибка проверки: {type(exc).__name__}: {str(exc)[:180]}",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ К товарам", callback_data="admin_test_purchase")]]),
+        )
+        await safe_query_answer(query)
+        return
+
+    checks = []
+    passed = True
+    if buyer:
+        checks.append("✅ Профиль покупателя найден")
+    else:
+        checks.append("❌ Профиль покупателя не найден")
+        passed = False
+
+    if product:
+        checks.append(f"✅ Товар найден: {product_title(product)}")
+    else:
+        checks.append("❌ Товар не найден")
+        passed = False
+
+    price = None
+    if product:
+        try:
+            price = int(product.get("price", 0) or 0)
+            if price < 0:
+                raise ValueError("negative price")
+            checks.append(f"✅ Цена корректна: {price} VXC")
+        except (TypeError, ValueError):
+            checks.append("❌ Некорректная цена товара")
+            passed = False
+
+    if buyer and price is not None:
+        try:
+            balance = int(buyer.get("balance", 0) or 0)
+        except (TypeError, ValueError):
+            balance = -1
+        if balance >= price:
+            checks.append(f"✅ Баланса достаточно: {balance} VXC")
+        else:
+            checks.append(f"❌ Недостаточно средств: баланс {balance} VXC, нужно {price} VXC")
+            passed = False
+
+    if product:
+        if product.get("store_id") and store:
+            if store_is_open(store):
+                checks.append("✅ Магазин найден и открыт")
+            else:
+                checks.append("ℹ️ Магазин найден, но закрыт: реальный заказ должен попасть в очередь")
+        else:
+            checks.append("❌ Магазин товара не найден")
+            passed = False
+
+    result_label = "✅ ИМИТАЦИЯ ПРОЙДЕНА" if passed else "⚠️ ИМИТАЦИЯ НЕ ПРОЙДЕНА"
+    text = (
+        "🧪 Результат тестовой покупки\n\n"
+        f"{result_label}\n\n"
+        + "\n".join(checks)
+        + "\n\nℹ️ Это только проверка условий. Функция checkout_vxc не вызывалась.\n"
+        "💰 Баланс, товары, корзина и заказы не изменялись."
+    )
     await query.edit_message_text(
         text[:4000],
-        reply_markup=InlineKeyboardMarkup(
-            buttons
-        ),
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔁 Проверить другой товар", callback_data="admin_test_purchase")],
+            [InlineKeyboardButton("⬅️ К диагностике", callback_data="admin_diagnostics")],
+        ]),
     )
-
     await safe_query_answer(query)
 
-async def nearby_stores(
+
+async def diagnostics_command(update, context):
+    """Read-only health check; available only to admins."""
+    user = update.effective_user
+    if not user or not is_admin(user.id):
+        if update.message:
+            await update.message.reply_text("⛔ Нет доступа.")
+        return
+
+    started = datetime.now(timezone.utc)
+    report = [f"🩺 VexMart diagnostics — {VERSION}", f"Время UTC: {started.strftime('%Y-%m-%d %H:%M:%S')}"]
+
+    try:
+        me = await asyncio.wait_for(context.bot.get_me(), timeout=12)
+        report.append(f"✅ Telegram API: доступен (@{me.username or 'без username'})")
+    except Exception as exc:
+        report.append(f"❌ Telegram API: {type(exc).__name__}: {str(exc)[:180]}")
+
+    try:
+        def _check_supabase():
+            return supabase.table("users").select("id").limit(1).execute()
+        result = await asyncio.wait_for(asyncio.to_thread(_check_supabase), timeout=15)
+        report.append(f"✅ Supabase: ответ получен (тестовая выборка: {len(result.data or [])} строк)")
+    except Exception as exc:
+        report.append(f"❌ Supabase: {type(exc).__name__}: {str(exc)[:180]}")
+
+    report.append(f"🐍 Python: {__import__('sys').version.split()[0]}")
+    render_detected = bool(os.getenv("RENDER") or os.getenv("RENDER_SERVICE_ID"))
+    report.append("☁️ Render: окружение обнаружено" if render_detected else "☁️ Render: признак окружения не найден")
+    last_callback = context.application.bot_data.get("last_callback_duration_ms")
+    report.append(f"⏱ Последняя обработка кнопки: {last_callback} мс" if last_callback is not None else "⏱ Время обработки кнопок: пока нет замеров")
+    report.append("ℹ️ Проверка только читает данные; баланс, товары и заказы не изменяются.")
+    report.append("ℹ️ Тестовая покупка доступна отдельно в безопасном режиме: без списания VXC и создания заказа.")
+    text = "\n".join(report)
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🧪 Тестовая покупка", callback_data="admin_test_purchase")],
+        [InlineKeyboardButton("⬅️ Назад", callback_data="admin")],
+    ])
+    if update.message:
+        await update.message.reply_text(text[:4000], reply_markup=keyboard)
+    elif update.callback_query:
+        await update.callback_query.edit_message_text(text[:4000], reply_markup=keyboard)
+        await safe_query_answer(update.callback_query)
+
+async def callback_router(update, context):
+    """Measure callback handling time without changing routing behavior."""
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    try:
+        return await _callback_router_impl(update, context)
+    finally:
+        elapsed_ms = round((loop.time() - started) * 1000, 1)
+        context.application.bot_data["last_callback_duration_ms"] = elapsed_ms
+        if elapsed_ms >= 3000:
+            print(f"[SLOW CALLBACK] {elapsed_ms} ms", flush=True)
+
+async def _callback_router_impl(
     update,
     context,
 ):
     query = update.callback_query
+    data = query.data or ""
+    print(f"[CALLBACK RECEIVED] user={query.from_user.id}, data={data}", flush=True)
 
-    await query.edit_message_text(
-        "📍 Чтобы найти магазины рядом, "
-        "отправь свою геолокацию.",
-        reply_markup=InlineKeyboardMarkup(
-            [[
-                InlineKeyboardButton(
-                    "⬅️ Назад",
-                    callback_data="back_menu",
-                )
-            ]]
-        ),
-    )
-
-    context.user_data[
-        "awaiting_location"
-    ] = True
-
-    await safe_query_answer(query)
-
-async def receive_location(
-    update,
-    context,
-):
-    if not context.user_data.get(
-        "awaiting_location"
-    ):
-        return
-
-    context.user_data[
-        "awaiting_location"
-    ] = False
-
-    location = update.message.location
-
-    latitude = location.latitude
-    longitude = location.longitude
-
-    stores = await asyncio.to_thread(db_select, 'stores')
-
-    nearby = []
-
-    for store in stores:
-        lat = store.get("latitude")
-        lon = store.get("longitude")
-
-        if lat is None or lon is None:
-            continue
-
-        lat_diff = abs(
-            float(lat) - latitude
-        )
-
-        lon_diff = abs(
-            float(lon) - longitude
-        )
-
-        distance = (
-            lat_diff ** 2
-            + lon_diff ** 2
-        ) ** 0.5
-
-        nearby.append(
-            (
-                distance,
-                store,
-            )
-        )
-
-    nearby.sort(
-        key=lambda x: x[0]
-    )
-
-    nearby = nearby[:10]
-
-    if not nearby:
-        await update.message.reply_text(
-            "📍 Рядом магазинов не найдено.",
-            reply_markup=buyer_menu(
-                update.effective_user.id
-            ),
-        )
-        return
-
-    text = "📍 Магазины рядом:\n\n"
-    buttons = []
-
-    for _, store in nearby:
-        text += (
-            f"🏪 {store.get('name')}\n"
-            f"📍 {store.get('address') or 'Адрес не указан'}\n\n"
-        )
-
-        buttons.append(
-            [
-                InlineKeyboardButton(
-                    f"🏪 {store.get('name')}",
-                    callback_data=(
-                        f"store_{store['id']}"
-                    ),
-                )
-            ]
-        )
-
-    await update.message.reply_text(
-        text,
-        reply_markup=InlineKeyboardMarkup(
-            buttons
-        ),
-    )
-
-def is_superadmin(user_id):
-    return bool(SUPERADMIN_ID) and user_id == SUPERADMIN_ID
-
-def is_admin(user_id):
-    return user_id in ADMIN_IDS or is_superadmin(user_id)
-
-async def salary_command(update, context):
-    """Выдача зарплаты в VXC доступна только SUPERADMIN_ID."""
-    message = update.effective_message
-    actor = update.effective_user
-
-    if not actor or not is_superadmin(actor.id):
-        await message.reply_text("⛔ Выдавать зарплату может только главный администратор.")
-        return
-
-    if len(context.args) != 2:
-        await message.reply_text(
-            "Использование:\n"
-            "/salary @username сумма\n"
-            "или /salary Telegram_ID сумма\n\n"
-            "Например: /salary @friend 50"
-        )
-        return
-
-    target_text = context.args[0].strip()
     try:
-        amount = int(context.args[1])
-    except (TypeError, ValueError):
-        await message.reply_text("❌ Сумма должна быть целым числом VXC.")
-        return
 
-    if amount <= 0:
-        await message.reply_text("❌ Сумма зарплаты должна быть больше нуля.")
-        return
-    if amount > 1_000_000:
-        await message.reply_text("❌ За одну выдачу можно начислить не больше 1 000 000 VXC.")
-        return
+        if data == "admin_diagnostics":
+            await diagnostics_command(update, context)
+            return
 
-    users = await asyncio.to_thread(db_select, 'users')
-    target = None
+        if data == "admin_test_purchase":
+            await admin_test_purchase_menu(update, context)
+            return
 
-    if target_text.startswith("@"):
-        username = target_text[1:].casefold()
-        target = next(
-            (user for user in users
-             if str(user.get("username") or "").casefold() == username),
-            None,
-        )
-    else:
-        try:
-            target_id = int(target_text)
-        except ValueError:
-            await message.reply_text(
-                "❌ Укажи Telegram ID числом или username с символом @."
+        if data.startswith("admin_test_purchase_product_"):
+            await admin_test_purchase_run(
+                update,
+                context,
+                data.rsplit("_", 1)[1],
             )
             return
-        target = next(
-            (user for user in users if user.get("id") == target_id),
-            None,
+
+        # ----------------------------
+        # DAILY BONUS
+        # ----------------------------
+
+        if data == "daily_bonus":
+            await claim_daily_bonus(
+                update,
+                context,
+            )
+            return
+
+        if data == "achievements":
+            await show_achievements(
+                update,
+                context,
+            )
+            return
+
+        if data == "favorites":
+            await show_favorites(update, context)
+            return
+
+        if data.startswith("favorite_toggle_"):
+            await toggle_favorite(update, context, int(data.rsplit("_", 1)[1]))
+            return
+
+        if data.startswith("ask_seller_"):
+            await ask_seller_start(update, context, int(data.rsplit("_", 1)[1]))
+            return
+
+        if data == "seller_questions":
+            await show_seller_questions(update, context)
+            return
+
+        if data.startswith("answer_question_"):
+            await answer_seller_question_start(update, context, int(data.rsplit("_", 1)[1]))
+            return
+
+        if data == "transfer_vxc":
+            await start_vxc_transfer(update, context)
+            return
+
+        if data.startswith("buyer_order_"):
+            await buyer_order_details(update, context, int(data.rsplit("_", 1)[1]))
+            return
+
+        if data.startswith("buyer_cancel_order_"):
+            await buyer_cancel_order(update, context, int(data.rsplit("_", 1)[1]))
+            return
+
+        if data.startswith("buyer_confirm_order_"):
+            await buyer_confirm_order(update, context, int(data.rsplit("_", 1)[1]))
+            return
+
+        if data.startswith("repeat_order_"):
+            await repeat_order(update, context, int(data.rsplit("_", 1)[1]))
+            return
+
+        if data == "checkout_cart":
+            await checkout_cart(update, context)
+            return
+
+        if data == "categories":
+            await show_categories(update, context)
+            return
+
+        if data.startswith("category_"):
+            await show_category_products(
+                update,
+                context,
+                int(data.split("_")[-1]),
+            )
+            return
+
+        if data == "smart_search":
+            await smart_search_start(update, context)
+            return
+
+        if data == "store_map":
+            await show_store_map(update, context)
+            return
+
+        if data == "edit_product_category":
+            await safe_query_answer(query)
+            return
+
+        if data.startswith("edit_product_category_"):
+            await choose_product_category(
+                update,
+                context,
+                int(data.split("_")[-1]),
+            )
+            return
+
+        if data.startswith("set_product_category_"):
+            parts = data.split("_")
+            await set_product_category(
+                update,
+                context,
+                int(parts[3]),
+                int(parts[4]),
+            )
+            return
+
+        if data == "create_store":
+            await create_store_start(update, context)
+            return
+
+        if data.startswith("leaderboard_"):
+            await show_leaderboard(
+                update,
+                context,
+                data[len("leaderboard_"):],
+            )
+            return
+
+        if data.startswith("claim_task_"):
+            await claim_task(
+                update,
+                context,
+                int(data.split("_")[-1]),
+            )
+            return
+
+        if data.startswith("open_store_"):
+            await open_store(
+                update,
+                context,
+                int(data.split("_")[-1]),
+            )
+            return
+
+        if data.startswith("close_store_"):
+            await close_store(
+                update,
+                context,
+                int(data.split("_")[-1]),
+            )
+            return
+
+        if data == "noop":
+            await safe_query_answer(query)
+            return
+
+        # ----------------------------
+        # STORE EDIT / DELETE
+        # ----------------------------
+
+        if data == "edit_store":
+            await edit_store_menu(
+                update,
+                context,
+            )
+            return
+
+        if data == "delete_store":
+            await delete_store_confirm(
+                update,
+                context,
+            )
+            return
+
+        if data.startswith(
+            "delete_store_yes_"
+        ):
+            store_id = int(
+                data.split("_")[-1]
+            )
+
+            await delete_store(
+                update,
+                context,
+                store_id,
+            )
+            return
+
+        if data.startswith(
+            "edit_store_field_"
+        ):
+            parts = data.split("_")
+            store_id = int(parts[3])
+            field = parts[4]
+
+            await edit_store_field(
+                update,
+                context,
+                store_id,
+                field,
+            )
+            return
+
+        # ----------------------------
+        # PRODUCT EDIT / DELETE
+        # ----------------------------
+
+        if data.startswith(
+            "edit_product_field_"
+        ):
+            parts = data.split("_")
+            product_id = int(parts[3])
+            field = parts[4]
+
+            await edit_product_field(
+                update,
+                context,
+                product_id,
+                field,
+            )
+            return
+
+        if data.startswith(
+            "edit_product_"
+        ):
+            product_id = int(
+                data.split("_")[-1]
+            )
+
+            await edit_product_menu(
+                update,
+                context,
+                product_id,
+            )
+            return
+
+        if data.startswith(
+            "delete_product_"
+        ):
+            product_id = int(
+                data.split("_")[-1]
+            )
+
+            await delete_product_confirm(
+                update,
+                context,
+                product_id,
+            )
+            return
+
+        if data.startswith(
+            "delete_product_yes_"
+        ):
+            product_id = int(
+                data.split("_")[-1]
+            )
+
+            await delete_product(
+                update,
+                context,
+                product_id,
+            )
+            return
+
+        # ----------------------------
+        # STORE RATINGS
+        # ----------------------------
+
+        if data.startswith(
+            "rate_store_"
+        ):
+            store_id = int(
+                data.split("_")[-1]
+            )
+
+            await rate_store_menu(
+                update,
+                context,
+                store_id,
+            )
+            return
+
+        if data.startswith(
+            "set_store_rating_"
+        ):
+            parts = data.split("_")
+            store_id = int(parts[3])
+            rating = int(parts[4])
+
+            await set_store_rating(
+                update,
+                context,
+                store_id,
+                rating,
+            )
+            return
+
+        # ----------------------------
+        # PRODUCT REVIEWS
+        # ----------------------------
+
+        if data.startswith(
+            "review_product_"
+        ):
+            product_id = int(
+                data.split("_")[-1]
+            )
+
+            await review_product_menu(
+                update,
+                context,
+                product_id,
+            )
+            return
+
+        if data.startswith(
+            "set_product_rating_"
+        ):
+            parts = data.split("_")
+            product_id = int(parts[3])
+            rating = int(parts[4])
+
+            await set_product_rating(
+                update,
+                context,
+                product_id,
+                rating,
+            )
+            return
+
+        if data.startswith(
+            "write_review_"
+        ):
+            product_id = int(
+                data.split("_")[-1]
+            )
+
+            await write_review(
+                update,
+                context,
+                product_id,
+            )
+            return
+
+        # ----------------------------
+        # REQUESTS
+        # ----------------------------
+
+        if data.startswith(
+            "approve_request_"
+        ):
+            request_id = int(
+                data.split("_")[-1]
+            )
+
+            await approve_request(
+                update,
+                context,
+                request_id,
+            )
+            return
+
+        if data.startswith(
+            "reject_request_"
+        ):
+            request_id = int(
+                data.split("_")[-1]
+            )
+
+            await reject_request(
+                update,
+                context,
+                request_id,
+            )
+            return
+
+        if data.startswith(
+            "approve_invite_"
+        ):
+            request_id = int(
+                data.split("_")[-1]
+            )
+
+            await approve_invite(
+                update,
+                context,
+                request_id,
+            )
+            return
+
+        if data.startswith(
+            "reject_invite_"
+        ):
+            request_id = int(
+                data.split("_")[-1]
+            )
+
+            await reject_invite(
+                update,
+                context,
+                request_id,
+            )
+            return
+
+        # ----------------------------
+        # JOIN STORE
+        # ----------------------------
+
+        if data.startswith(
+            "join_store_"
+        ):
+            store_id = int(
+                data.split("_")[-1]
+            )
+
+            await join_store(
+                update,
+                context,
+                store_id,
+            )
+            return
+
+        # ----------------------------
+        # SELLER ORDERS
+        # ----------------------------
+
+        if data.startswith(
+            "seller_order_"
+        ):
+            order_id = int(
+                data.split("_")[-1]
+            )
+
+            await seller_order_details(
+                update,
+                context,
+                order_id,
+            )
+            return
+
+        if data.startswith(
+            "accept_order_"
+        ):
+            order_id = int(
+                data.split("_")[-1]
+            )
+
+            await accept_order(
+                update,
+                context,
+                order_id,
+            )
+            return
+
+        if data.startswith(
+            "cancel_order_"
+        ):
+            order_id = int(
+                data.split("_")[-1]
+            )
+
+            await cancel_order(
+                update,
+                context,
+                order_id,
+            )
+            return
+
+        if data.startswith(
+            "complete_order_"
+        ):
+            order_id = int(
+                data.split("_")[-1]
+            )
+
+            await complete_order(
+                update,
+                context,
+                order_id,
+            )
+            return
+
+        # ----------------------------
+        # STORE SELLERS
+        # ----------------------------
+
+        if data.startswith(
+            "store_sellers_"
+        ):
+            store_id = int(
+                data.split("_")[-1]
+            )
+
+            await store_sellers(
+                update,
+                context,
+                store_id,
+            )
+            return
+
+        # ----------------------------
+        # PRODUCTS
+        # ----------------------------
+
+        if data.startswith(
+            "addcart_"
+        ):
+            product_id = int(
+                data.split("_")[-1]
+            )
+
+            await add_to_cart(
+                update,
+                context,
+                product_id,
+            )
+            return
+
+        if data.startswith(
+            "buy_"
+        ):
+            product_id = int(
+                data.split("_")[-1]
+            )
+
+            await buy_product(
+                update,
+                context,
+                product_id,
+            )
+            return
+
+        if data.startswith(
+            "product_"
+        ):
+            product_id = int(
+                data.split("_")[-1]
+            )
+
+            await show_product(
+                update,
+                context,
+                product_id,
+            )
+            return
+
+        # ----------------------------
+        # STORE STATS
+        # ----------------------------
+
+        # Обрабатываем раньше общего префикса store_,
+        # иначе store_stats воспринимается как ID магазина.
+        if data == "store_stats":
+            await store_stats(update, context)
+            return
+
+        # ----------------------------
+        # STORES
+        # ----------------------------
+
+        if data.startswith(
+            "store_"
+        ):
+            suffix = data[
+                len("store_"):
+            ]
+
+            if not suffix.isdigit():
+                await safe_query_answer(
+                    query,
+                    "⚠️ Старая кнопка больше не действует.",
+                )
+                return
+
+            store_id = int(suffix)
+
+            await show_store(
+                update,
+                context,
+                store_id,
+            )
+            return
+
+        # ----------------------------
+        # ADMIN
+        # ----------------------------
+
+        if data == "admin":
+            await admin_panel(
+                update,
+                context,
+            )
+            return
+        if data == "salary_menu":
+            await salary_menu(update, context); return
+        if data == "salary_history":
+            await salary_history(update, context); return
+        if data == "salary_plans":
+            await salary_plans(update, context); return
+        if data.startswith("salary_user_"):
+            await salary_begin_amount(update, context, int(data.rsplit("_",1)[1])); return
+        if data.startswith("salary_toggle_"):
+            await salary_toggle(update, context, int(data.rsplit("_",1)[1])); return
+        if data.startswith("salary_edit_"):
+            if not is_superadmin(query.from_user.id):
+                await safe_query_answer(query,"Нет доступа.",show_alert=True); return
+            plan_id=int(data.rsplit("_",1)[1])
+            if not await asyncio.to_thread(db_select, 'salary_plans', filters_dict={'id': plan_id}, limit=1):
+                await safe_query_answer(query,"План не найден.",show_alert=True); return
+            context.user_data["salary_edit_plan_id"]=plan_id
+            await query.edit_message_text(f"Введи новую сумму VXC для плана #{plan_id} (1–1 000 000):")
+            await safe_query_answer(query); return
+        if data.startswith("salary_cancel_"):
+            if not is_superadmin(query.from_user.id):
+                await safe_query_answer(query,"Нет доступа.",show_alert=True); return
+            plan_id=int(data.rsplit("_",1)[1])
+            await asyncio.to_thread(db_delete, 'salary_plans', {'id': plan_id})
+            await salary_plans(update,context); return
+        if data in {"salary_once", "salary_repeat"}:
+            if not is_superadmin(query.from_user.id):
+                await safe_query_answer(query, "Нет доступа.", show_alert=True); return
+            draft=context.user_data.get("salary_draft")
+            if not draft:
+                await safe_query_answer(query, "Сессия истекла. Начни заново.", show_alert=True); return
+            if data == "salary_once":
+                target_id=int(draft["recipient_id"]); amount=int(draft["amount"])
+                target=await asyncio.to_thread(get_user, target_id)
+                if not target or not await asyncio.to_thread(add_balance, target_id, amount):
+                    await safe_query_answer(query,"Не удалось начислить зарплату.",show_alert=True); return
+                await asyncio.to_thread(db_insert, 'salary_payments', {'recipient_id': target_id, 'amount': amount, 'created_by': query.from_user.id, 'payment_type': 'manual'})
+                context.user_data.pop("salary_draft",None)
+                await query.edit_message_text(f"✅ Начислено {amount} VXC администратору {target_id}. Баланс не списывался ни у кого.",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ К зарплате",callback_data="salary_menu")]]))
+                await notify_user(context.bot,target_id,f"💰 Тебе начислена зарплата: +{amount} VXC.")
+                await notify_user(context.bot,SUPERADMIN_ID,f"✅ Ты начислил зарплату {amount} VXC администратору {target_id}.")
+                await safe_query_answer(query); return
+            draft["stage"]="period"
+            await query.edit_message_text("Выбери период:",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Ежедневно",callback_data="salary_period_daily")],[InlineKeyboardButton("Еженедельно",callback_data="salary_period_weekly")],[InlineKeyboardButton("Ежемесячно",callback_data="salary_period_monthly")]]))
+            await safe_query_answer(query); return
+        if data.startswith("salary_period_"):
+            if not is_superadmin(query.from_user.id):
+                await safe_query_answer(query,"Нет доступа.",show_alert=True); return
+            draft=context.user_data.get("salary_draft")
+            if not draft:
+                await safe_query_answer(query,"Сессия истекла.",show_alert=True); return
+            period=data.rsplit("_",1)[1]; draft["period"]=period; draft["stage"]="count"
+            await query.edit_message_text("Сколько выплат в каждом периоде? Введи число от 1 до 10.")
+            await safe_query_answer(query); return
+
+        if data == "admin_stats":
+            await admin_stats(update, context)
+            return
+
+        if data == "admin_categories":
+            await admin_categories(update, context)
+            return
+
+        if data == "admin_users":
+            await admin_users(
+                update,
+                context,
+            )
+            return
+
+        if data == "admin_stores":
+            await admin_stores(
+                update,
+                context,
+            )
+            return
+
+        if data == "admin_products":
+            await admin_products(
+                update,
+                context,
+            )
+            return
+
+        if data == "admin_orders":
+            await admin_orders(
+                update,
+                context,
+            )
+            return
+
+        # ----------------------------
+        # MENUS
+        # ----------------------------
+
+        if data == "back_menu":
+            await back_menu(
+                update,
+                context,
+            )
+            return
+
+        if data == "seller_menu":
+            await show_seller_menu(
+                update,
+                context,
+            )
+            return
+
+        if data == "stores":
+            await show_stores(
+                update,
+                context,
+            )
+            return
+
+        if data == "nearby_stores":
+            await nearby_stores(
+                update,
+                context,
+            )
+            return
+
+        if data == "profile":
+            await show_profile(
+                update,
+                context,
+            )
+            return
+
+        if data == "cart":
+            await show_cart(
+                update,
+                context,
+            )
+            return
+
+        if data == "clear_cart":
+            await clear_cart(
+                update,
+                context,
+            )
+            return
+
+        if data == "buyer_orders":
+            await buyer_orders(
+                update,
+                context,
+            )
+            return
+
+        if data == "seller_orders":
+            await seller_orders(
+                update,
+                context,
+            )
+            return
+
+        if data == "tasks":
+            await show_tasks(
+                update,
+                context,
+            )
+            return
+
+        if data == "my_store":
+            await my_store(
+                update,
+                context,
+            )
+            return
+
+        if data == "my_products":
+            await my_products(
+                update,
+                context,
+            )
+            return
+
+        if data == "add_seller":
+            await add_seller(
+                update,
+                context,
+            )
+            return
+
+        if data == "seller_requests":
+            await show_seller_requests(
+                update,
+                context,
+            )
+            return
+
+        if data == "become_seller":
+            await become_seller(
+                update,
+                context,
+            )
+            return
+
+        if data == "switch_buyer":
+            await switch_buyer(
+                update,
+                context,
+            )
+            return
+
+        # ----------------------------
+        # UNKNOWN
+        # ----------------------------
+
+        await safe_query_answer(
+            query,
+            "Неизвестная команда.",
         )
 
-    if not target:
-        await message.reply_text(
-            "❌ Пользователь не найден в VexMart. Пусть он сначала запустит бота командой /start."
+    except Exception as e:
+        print(
+            f"[CALLBACK ERROR] {data}: {e}"
         )
+
+        await safe_query_answer(
+            query,
+            "⚠️ Произошла ошибка.",
+        )
+
+async def text_handler(
+    update,
+    context,
+):
+    edit_plan_id=context.user_data.get("salary_edit_plan_id")
+    if edit_plan_id is not None:
+        if not is_superadmin(update.effective_user.id):
+            context.user_data.pop("salary_edit_plan_id",None); return
+        try: new_amount=int((update.message.text or "").strip())
+        except ValueError: new_amount=0
+        if not 1 <= new_amount <= 1_000_000:
+            await update.message.reply_text("Введи целое число от 1 до 1 000 000 VXC."); return
+        await asyncio.to_thread(db_update, 'salary_plans', {'amount': new_amount}, {'id': edit_plan_id})
+        context.user_data.pop("salary_edit_plan_id",None)
+        await update.message.reply_text(f"✅ Сумма выплат в плане #{edit_plan_id} изменена на {new_amount} VXC.")
+        return
+    if await process_vxc_transfer_text(update, context):
+        return
+    if await process_seller_question_text(update, context):
+        return
+    if await process_seller_question_reply(update, context):
+        return
+    if await process_salary_text(update, context):
+        return
+    draft=context.user_data.get("salary_draft")
+    if draft and draft.get("stage") == "count":
+        try: count=int((update.message.text or "").strip())
+        except ValueError: count=0
+        if not 1 <= count <= 10:
+            await update.message.reply_text("Введи число от 1 до 10."); return
+        draft["count"]=count; draft["stage"]="schedule"
+        period=draft["period"]
+        example="09:00\n18:30" if period=="daily" else ("пн 09:00\nпт 18:00" if period=="weekly" else "1\n15")
+        description="Время HH:MM, каждая выплата отдельной строкой." if period=="daily" else ("День недели и время (пн/вт/ср/чт/пт/сб/вс HH:MM)." if period=="weekly" else "Только число месяца 1–31, без времени. Несуществующий день месяца пропускается.")
+        await update.message.reply_text(f"Теперь отправь {count} строк(и). {description}\nПример:\n{example}")
+        return
+    if await process_smart_search(update, context):
         return
 
-    if target.get("id") == actor.id:
-        await message.reply_text("ℹ️ Зарплату можно выдавать другим пользователям, не самому себе.")
+    if await process_create_store(
+        update,
+        context,
+    ):
         return
 
-    if not await asyncio.to_thread(add_balance, target['id'], amount):
-        await message.reply_text("⚠️ Не получилось начислить зарплату. Попробуй позже.")
+    if await process_seller_username(
+        update,
+        context,
+    ):
         return
 
-    new_balance = int(target.get("balance", 0) or 0) + amount
-    target_name = (
-        f"@{target.get('username')}"
-        if target.get("username")
-        else str(target.get("first_name") or target.get("id"))
+    if await process_store_edit(
+        update,
+        context,
+    ):
+        return
+
+    if await process_product_edit(
+        update,
+        context,
+    ):
+        return
+
+    if await process_review(
+        update,
+        context,
+    ):
+        return
+
+    if context.user_data.get(
+        "awaiting_location"
+    ):
+        return
+
+    # ========================================================
+    # EASTER EGGS — exact message match, case-insensitive
+    # Images are stored in the project's root directory.
+    # ========================================================
+    easter_eggs = {
+        "человек": "IMG_20261031_171705.jpg",
+        "песня": "i (14).jpeg",
+        "авиасейлс": "a6a456o5tgt30yrnjnp72hpjbjz8pxsx.png",
+    }
+
+    easter_egg_file = easter_eggs.get(
+        (update.message.text or "").strip().casefold()
     )
-    await message.reply_text(
-        "✅ Зарплата начислена!\n\n"
-        f"👤 Получатель: {target_name}\n"
-        f"💵 Начислено: +{amount} VXC\n"
-        f"💰 Новый баланс: {new_balance} VXC"
-    )
 
-async def salary_menu(update, context):
-    query = update.callback_query
-    if not is_superadmin(query.from_user.id):
-        await safe_query_answer(query, "Нет доступа.", show_alert=True)
-        return
-    admins = sorted((uid for uid in ADMIN_IDS if uid != SUPERADMIN_ID))
-    users = {int(u.get("id")): u for u in await asyncio.to_thread(db_select, 'users') if u.get("id") is not None}
-    rows = []
-    for uid in admins:
-        user = users.get(uid, {})
-        name = user.get("first_name") or user.get("username") or str(uid)
-        rows.append([InlineKeyboardButton(f"👤 {str(name)[:28]} · {uid}", callback_data=f"salary_user_{uid}")])
-    rows.append([InlineKeyboardButton("📜 История выплат", callback_data="salary_history")])
-    rows.append([InlineKeyboardButton("🗓 Мои планы выплат", callback_data="salary_plans")])
-    rows.append([InlineKeyboardButton("⬅️ Назад", callback_data="admin")])
-    await query.edit_message_text("💰 Зарплата\n\nВыбери обычного администратора:", reply_markup=InlineKeyboardMarkup(rows))
-    await safe_query_answer(query)
+    if easter_egg_file:
+        image_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            easter_egg_file,
+        )
 
-async def salary_history(update, context):
-    q = update.callback_query
-    if not is_superadmin(q.from_user.id):
-        await safe_query_answer(q, "Нет доступа.", show_alert=True); return
-    rows = await asyncio.to_thread(db_select, 'salary_payments', order_by='paid_at', limit=20)
-    lines = ["📜 Последние выплаты зарплаты:\n"]
-    for r in rows:
-        lines.append(f"• {r.get('amount')} VXC → {r.get('recipient_id')} · {str(r.get('paid_at') or '')[:16]}")
-    if not rows: lines.append("Выплат пока нет.")
-    await q.edit_message_text("\n".join(lines)[:3900], reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ К зарплате", callback_data="salary_menu")]]))
-    await safe_query_answer(q)
-
-async def salary_plans(update, context):
-    q = update.callback_query
-    if not is_superadmin(q.from_user.id):
-        await safe_query_answer(q, "Нет доступа.", show_alert=True); return
-    plans = await asyncio.to_thread(db_select, 'salary_plans', order_by='created_at', limit=30)
-    lines = ["🗓 Планы выплат:\n"]
-    buttons = []
-    for plan in plans:
-        state = "🟢" if plan.get("active") else "⏸"
-        lines.append(f"{state} #{plan.get('id')} · {plan.get('recipient_id')} · {plan.get('amount')} VXC · {plan.get('period')}")
-        buttons.append([InlineKeyboardButton(f"{state} План #{plan.get('id')} — вкл/выкл", callback_data=f"salary_toggle_{plan.get('id')}"), InlineKeyboardButton("Изменить сумму", callback_data=f"salary_edit_{plan.get('id')}")])
-        buttons.append([InlineKeyboardButton(f"❌ Отменить план #{plan.get('id')}", callback_data=f"salary_cancel_{plan.get('id')}")])
-    if not plans: lines.append("Планов пока нет.")
-    buttons.append([InlineKeyboardButton("⬅️ К зарплате", callback_data="salary_menu")])
-    await q.edit_message_text("\n".join(lines)[:3900], reply_markup=InlineKeyboardMarkup(buttons))
-    await safe_query_answer(q)
-
-async def salary_toggle(update, context, plan_id):
-    q = update.callback_query
-    if not is_superadmin(q.from_user.id):
-        await safe_query_answer(q, "Нет доступа.", show_alert=True); return
-    plans = await asyncio.to_thread(db_select, 'salary_plans', filters_dict={'id': plan_id}, limit=1)
-    if not plans:
-        await safe_query_answer(q, "План не найден.", show_alert=True); return
-    await asyncio.to_thread(db_update, 'salary_plans', {'active': not bool(plans[0].get('active'))}, {'id': plan_id})
-    await salary_plans(update, context)
-
-async def salary_begin_amount(update, context, recipient_id):
-    q = update.callback_query
-    if not is_superadmin(q.from_user.id) or recipient_id not in ADMIN_IDS or recipient_id == SUPERADMIN_ID:
-        await safe_query_answer(q, "Получатель не является обычным администратором.", show_alert=True); return
-    context.user_data["salary_draft"] = {"recipient_id": recipient_id}
-    await q.edit_message_text("Введи сумму зарплаты в VXC (целое число от 1 до 1 000 000):", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Отмена", callback_data="salary_menu")]]))
-    await safe_query_answer(q)
-
-async def process_salary_text(update, context):
-    draft = context.user_data.get("salary_draft")
-    if not draft:
-        return False
-    if not is_superadmin(update.effective_user.id):
-        context.user_data.pop("salary_draft", None); return True
-    raw = (update.message.text or "").strip()
-    stage = draft.get("stage", "amount")
-    if stage == "amount":
-        try: amount = int(raw)
-        except ValueError:
-            await update.message.reply_text("Введи целое число VXC."); return True
-        if not 1 <= amount <= 1_000_000:
-            await update.message.reply_text("Сумма должна быть от 1 до 1 000 000 VXC."); return True
-        draft["amount"] = amount
-        draft["stage"] = "mode"
-        await update.message.reply_text("Как начислять зарплату?", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Один раз", callback_data="salary_once"), InlineKeyboardButton("По расписанию", callback_data="salary_repeat")],[InlineKeyboardButton("Отмена", callback_data="salary_menu")]]))
-        return True
-    if stage == "schedule":
-        period = draft["period"]
-        parts = [x.strip() for x in raw.splitlines() if x.strip()]
         try:
-            if len(parts) != draft["count"]: raise ValueError
-            schedule=[]
-            if period == "daily":
-                for item in parts:
-                    hh, mm = map(int, item.split(":"))
-                    if not (0 <= hh <= 23 and 0 <= mm <= 59): raise ValueError
-                    schedule.append({"hour":hh,"minute":mm})
-            elif period == "weekly":
-                days={"пн":1,"понедельник":1,"вт":2,"вторник":2,"ср":3,"среда":3,"чт":4,"четверг":4,"пт":5,"пятница":5,"сб":6,"суббота":6,"вс":7,"воскресенье":7}
-                for item in parts:
-                    day, clock = item.split()
-                    weekday = days.get(day.casefold())
-                    if weekday is None and day.isdigit() and 1 <= int(day) <= 7: weekday=int(day)
-                    hh,mm=map(int,clock.split(":"))
-                    if weekday is None or not (0<=hh<=23 and 0<=mm<=59): raise ValueError
-                    schedule.append({"weekday":weekday,"hour":hh,"minute":mm})
-            else:
-                for item in parts:
-                    day=int(item)
-                    if not 1 <= day <= 31: raise ValueError
-                    schedule.append({"day":day})
-        except Exception:
-            example = "09:00\\n18:30" if period=="daily" else ("пн 09:00\\nпт 18:00" if period=="weekly" else "1\\n15")
-            await update.message.reply_text(f"Формат не подходит. Отправь ровно {draft['count']} строк(и). Пример:\n{example}")
-            return True
-        now = datetime.now(timezone.utc)
-        first = next_salary_due(period, schedule, now)
-        record={"recipient_id":draft["recipient_id"],"created_by":update.effective_user.id,"amount":draft["amount"],"period":period,"schedule":schedule,"active":True,"next_run_at":first.isoformat()}
-        inserted=await asyncio.to_thread(db_insert, 'salary_plans', record)
-        if not inserted:
-            await update.message.reply_text("Не удалось сохранить план. Проверь, что SQL-миграция 0.48.0 выполнена в Supabase.")
-        else:
-            await update.message.reply_text(f"✅ План зарплаты создан: {draft['amount']} VXC за каждое начисление. Первое — {first.astimezone(ZoneInfo('Asia/Omsk')).strftime('%d.%m.%Y %H:%M Омск')}.")
-        context.user_data.pop("salary_draft",None)
-        return True
-    return False
+            with open(image_path, "rb") as image:
+                await update.message.reply_photo(photo=image)
+        except FileNotFoundError:
+            print(f"[EASTER EGG ERROR] Image not found: {image_path}")
+            await update.message.reply_text(
+                "🥚 Эта пасхалка временно недоступна."
+            )
+        except Exception as e:
+            print(f"[EASTER EGG ERROR] {e}")
+            await update.message.reply_text(
+                "Не получилось отправить пасхалку. Попробуй ещё раз."
+            )
+        return
 
-def next_salary_due(period, schedule, after):
-    from datetime import time as dtime
-    local_tz = ZoneInfo("Asia/Omsk")
-    after = after.astimezone(local_tz)
-    candidates=[]
-    if period == "daily":
-        for item in schedule:
-            candidate=after.replace(hour=item["hour"],minute=item["minute"],second=0,microsecond=0)
-            if candidate <= after: candidate += timedelta(days=1)
-            candidates.append(candidate.astimezone(timezone.utc))
-    elif period == "weekly":
-        for item in schedule:
-            delta=(item["weekday"]-after.isoweekday())%7
-            candidate=(after+timedelta(days=delta)).replace(hour=item["hour"],minute=item["minute"],second=0,microsecond=0)
-            if candidate <= after: candidate += timedelta(days=7)
-            candidates.append(candidate.astimezone(timezone.utc))
-    else:
-        for item in schedule:
-            day=item["day"]
-            year,month=after.year,after.month
-            for _ in range(24):
-                import calendar
-                last=calendar.monthrange(year,month)[1]
-                if day <= last:
-                    candidate=after.replace(year=year,month=month,day=day,hour=0,minute=0,second=0,microsecond=0)
-                    if candidate > after: candidates.append(candidate.astimezone(timezone.utc))
-                    break
-                month += 1
-                if month == 13: month=1; year += 1
-    if not candidates: raise ValueError("No future salary date")
-    return min(candidates)
+    await update.message.reply_text(
+        "Используй кнопки меню 👇",
+        reply_markup=buyer_menu(
+            update.effective_user.id
+        ),
+    )
 
-async def salary_scheduler(application):
+async def location_handler(
+    update,
+    context,
+):
+    await receive_location(
+        update,
+        context,
+    )
+
+async def telegram_keep_alive(application):
+    """
+    Периодически обращаемся к Telegram API, чтобы поддерживать
+    активную сессию бота и не допускать ситуации, когда после
+    длительного простоя inline-кнопки начинают вести себя так,
+    будто бот больше не отвечает.
+
+    Интервал специально меньше 30 минут.
+    """
     while True:
         try:
-            now=datetime.now(timezone.utc)
-            due=await asyncio.to_thread(db_select, 'salary_plans', filters_dict={'active': True}, limit=200)
-            for plan in due:
-                run_at=_parse_datetime(plan.get("next_run_at"))
-                if not run_at or run_at > now: continue
-                next_run=next_salary_due(plan["period"],plan["schedule"],run_at+timedelta(seconds=1))
-                try:
-                    result=supabase.rpc("process_salary_payout",{"p_plan_id":plan["id"],"p_due_at":run_at.isoformat(),"p_next_run_at":next_run.isoformat()}).execute()
-                    if result.data:
-                        await notify_user(application.bot,int(plan["recipient_id"]),f"💰 Зарплата начислена автоматически: +{plan['amount']} VXC.")
-                        await notify_user(application.bot,SUPERADMIN_ID,f"✅ Зарплата {plan['amount']} VXC начислена администратору {plan['recipient_id']}.")
-                except Exception as e: print(f"[SALARY SCHEDULER ERROR] plan={plan.get('id')}: {e}")
-        except Exception as e: print(f"[SALARY LOOP ERROR] {e}")
-        await asyncio.sleep(30)
+            await application.bot.get_me()
+            print("[KEEP-ALIVE] Telegram connection refreshed")
+        except Exception as e:
+            print(f"[KEEP-ALIVE ERROR] {e}")
 
-async def start_salary_scheduler(application):
-    application.bot_data["salary_task"] = asyncio.create_task(salary_scheduler(application))
+        await asyncio.sleep(5 * 60)
 
-async def stop_salary_scheduler(application):
-    task=application.bot_data.get("salary_task")
+async def start_keep_alive(application):
+    task = asyncio.create_task(
+        telegram_keep_alive(application)
+    )
+    application.bot_data["keep_alive_task"] = task
+
+async def stop_keep_alive(application):
+    task = application.bot_data.get("keep_alive_task")
+
     if task:
         task.cancel()
-        try: await task
-        except asyncio.CancelledError: pass
 
-async def admin_panel(
-    update,
-    context,
-):
-    query = update.callback_query
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
 
-    if not is_admin(query.from_user.id):
-        await safe_query_answer(
-            query,
-            "Нет доступа.",
+AUTH_SESSION_DAYS = 30
+
+AUTH_CHALLENGE_MINUTES = 5
+
+AUTH_RATE_WINDOW_SECONDS = 600
+
+AUTH_RATE_MAX_ATTEMPTS = 10
+
+_auth_attempts = defaultdict(deque)
+
+def _utc_now():
+    return datetime.now(timezone.utc)
+
+def _iso_utc(value):
+    return value.isoformat()
+
+def _parse_datetime(value):
+    try:
+        result = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if result.tzinfo is None:
+            result = result.replace(tzinfo=timezone.utc)
+        return result
+    except (TypeError, ValueError):
+        return None
+
+def _sha256(value):
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+def _hash_password(password, salt=None):
+    salt_bytes = salt or secrets.token_bytes(16)
+    digest = hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt_bytes,
+        n=16384,
+        r=8,
+        p=1,
+        dklen=64,
+    )
+    return f"scrypt$16384$8$1${salt_bytes.hex()}${digest.hex()}"
+
+def _verify_password(password, stored):
+    try:
+        algorithm, n, r, p_value, salt_hex, digest_hex = stored.split("$", 5)
+        if algorithm != "scrypt":
+            return False
+        calculated = hashlib.scrypt(
+            password.encode("utf-8"),
+            salt=bytes.fromhex(salt_hex),
+            n=int(n),
+            r=int(r),
+            p=int(p_value),
+            dklen=len(bytes.fromhex(digest_hex)),
         )
-        return
+        return hmac.compare_digest(calculated.hex(), digest_hex)
+    except (ValueError, TypeError, MemoryError):
+        return False
 
-    users = await asyncio.to_thread(db_select, 'users')
-    stores = await asyncio.to_thread(db_select, 'stores')
-    products = await asyncio.to_thread(db_select, 'products')
-    orders = await asyncio.to_thread(db_select, 'orders')
-    categories = await asyncio.to_thread(db_select, 'categories')
+def _normalise_username(username):
+    return str(username or "").strip().casefold()
 
-    open_stores = sum(
-        1 for store in stores
-        if store_is_open(store)
-    )
-    balance_total = sum(
-        int(user.get("balance", 0) or 0)
-        for user in users
-    )
-
-    status_counts = {}
-    for order in orders:
-        status = str(order.get("status") or "unknown")
-        status_counts[status] = status_counts.get(status, 0) + 1
-
-    status_text = ", ".join(
-        f"{status}: {count}"
-        for status, count in sorted(status_counts.items())
-    ) or "нет заказов"
-
-    buttons = [
-        [
-            InlineKeyboardButton(
-                "🛍 Открыть Mini App",
-                web_app=WebAppInfo(url=MINI_APP_URL),
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "📊 Статистика",
-                callback_data="admin_stats",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "👥 Пользователи",
-                callback_data="admin_users",
-            ),
-            InlineKeyboardButton(
-                "🏪 Магазины",
-                callback_data="admin_stores",
-            ),
-        ],
-        [
-            InlineKeyboardButton(
-                "📦 Товары",
-                callback_data="admin_products",
-            ),
-            InlineKeyboardButton(
-                "🛒 Заказы",
-                callback_data="admin_orders",
-            ),
-        ],
-        [
-            InlineKeyboardButton(
-                "🗂 Категории",
-                callback_data="admin_categories",
-            )
-        ],
-        [InlineKeyboardButton("🩺 Диагностика VexMart", callback_data="admin_diagnostics")],
-        *([[InlineKeyboardButton("💰 Зарплата", callback_data="salary_menu")]] if is_superadmin(query.from_user.id) else []),
-        [
-            InlineKeyboardButton(
-                "⬅️ Назад",
-                callback_data="back_menu",
-            )
-        ],
-    ]
-
-    text = (
-        "🛠 Админ-панель\n\n"
-        f"VexMart {VERSION}\n\n"
-        f"👥 Пользователей: {len(users)}\n"
-        f"🏪 Магазинов: {len(stores)} "
-        f"(🟢 {open_stores})\n"
-        f"📦 Товаров: {len(products)}\n"
-        f"🗂 Категорий: {len(categories)}\n"
-        f"🛒 Заказов: {len(orders)}\n"
-        f"💰 Баланс пользователей: {balance_total} VXC\n\n"
-        f"📋 Статусы заказов: {status_text}"
+def _valid_username(username):
+    if not isinstance(username, str):
+        return False
+    username = username.strip()
+    return (
+        3 <= len(username) <= 24
+        and all(ch.isalnum() or ch in "_.-" for ch in username)
     )
 
-    await query.edit_message_text(
-        text[:4000],
-        reply_markup=InlineKeyboardMarkup(buttons),
+def _auth_rate_limited(request, action):
+    now = _utc_now().timestamp()
+    ip = request.remote or "unknown"
+    key = f"{ip}:{action}"
+    attempts = _auth_attempts[key]
+    while attempts and now - attempts[0] > AUTH_RATE_WINDOW_SECONDS:
+        attempts.popleft()
+    if len(attempts) >= AUTH_RATE_MAX_ATTEMPTS:
+        return True
+    attempts.append(now)
+    return False
+
+def _bearer_token(request):
+    value = request.headers.get("Authorization", "")
+    if not value.lower().startswith("bearer "):
+        return None
+    token = value[7:].strip()
+    return token if 20 <= len(token) <= 256 else None
+
+def _get_account_for_token(token):
+    sessions = db_select(
+        "app_sessions",
+        filters_dict={"token_hash": _sha256(token)},
+        limit=1,
     )
-    await safe_query_answer(query)
-
-async def admin_stats(update, context):
-    query = update.callback_query
-
-    if not is_admin(query.from_user.id):
-        await safe_query_answer(query, "Нет доступа.")
-        return
-
-    users = await asyncio.to_thread(db_select, 'users')
-    stores = await asyncio.to_thread(db_select, 'stores')
-    products = await asyncio.to_thread(db_select, 'products')
-    orders = await asyncio.to_thread(db_select, 'orders')
-    reviews = await asyncio.to_thread(db_select, 'product_reviews')
-    ratings = await asyncio.to_thread(db_select, 'store_ratings')
-    visits = await asyncio.to_thread(db_select, 'bot_visits')
-
-    completed = sum(
-        1 for order in orders
-        if order.get("status") == "completed"
+    if not sessions:
+        return None
+    session = sessions[0]
+    expires = _parse_datetime(session.get("expires_at"))
+    if session.get("revoked_at") or not expires or expires <= _utc_now():
+        return None
+    accounts = db_select(
+        "app_accounts",
+        filters_dict={"id": session.get("account_id")},
+        limit=1,
     )
-    pending = sum(
-        1 for order in orders
-        if order.get("status") in {"pending", "queued"}
-    )
-    total_sales = sum(
-        int(order.get("total_price", 0) or 0)
-        for order in orders
-        if order.get("status") == "completed"
-    )
+    return accounts[0] if accounts else None
 
-    text = (
-        "📊 Техническая статистика VexMart\n\n"
-        f"👥 Пользователей: {len(users)}\n"
-        f"🏪 Магазинов: {len(stores)}\n"
-        f"📦 Товаров: {len(products)}\n"
-        f"🛒 Заказов: {len(orders)}\n"
-        f"✅ Завершённых: {completed}\n"
-        f"⏳ Ожидающих: {pending}\n"
-        f"💰 Сумма завершённых продаж: {total_sales} VXC\n"
-        f"⭐ Отзывов: {len(reviews)}\n"
-        f"⭐ Оценок магазинов: {len(ratings)}\n"
-        f"👀 Посещений бота: {len(visits)}"
-    )
+def _create_app_session(account_id):
+    token = secrets.token_urlsafe(40)
+    created = db_insert("app_sessions", {
+        "account_id": account_id,
+        "token_hash": _sha256(token),
+        "expires_at": _iso_utc(_utc_now() + timedelta(days=AUTH_SESSION_DAYS)),
+    })
+    return token if created else None
 
-    await query.edit_message_text(
-        text,
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton(
-                "⬅️ Назад",
-                callback_data="admin",
-            )]
-        ]),
-    )
-    await safe_query_answer(query)
+async def _read_json_object(request):
+    try:
+        value = await request.json()
+    except Exception:
+        return None
+    return value if isinstance(value, dict) else None
 
-async def admin_categories(update, context):
-    query = update.callback_query
-
-    if not is_admin(query.from_user.id):
-        await safe_query_answer(query, "Нет доступа.")
-        return
-
-    categories = await asyncio.to_thread(get_categories)
-    products = await asyncio.to_thread(db_select, 'products')
-
-    lines = ["🗂 Категории\n"]
-    for category in categories:
-        count = sum(
-            1 for product in products
-            if product.get("category_id") == category.get("id")
-        )
-        lines.append(
-            f"#{category.get('id')} "
-            f"{category.get('name')} — {count} товаров"
-        )
-
-    if not categories:
-        lines.append("Категорий пока нет.")
-
-    await query.edit_message_text(
-        "\n".join(lines)[:4000],
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton(
-                "⬅️ Назад",
-                callback_data="admin",
-            )]
-        ]),
-    )
-    await safe_query_answer(query)
-
-async def admin_users(
-    update,
-    context,
-):
-    query = update.callback_query
-
-    if not is_admin(
-        query.from_user.id
-    ):
-        await safe_query_answer(
-            query,
-            "Нет доступа.",
-        )
-        return
-
-    users = await asyncio.to_thread(db_select, 'users', order_by='id', ascending=False, limit=30)
-
-    text = "👥 Пользователи:\n\n"
-
-    for user in users:
-        text += (
-            f"🆔 {user.get('id')}\n"
-            f"👤 {user.get('first_name') or '—'}\n"
-            f"@{user.get('username') or '—'}\n"
-            f"Роль: {user.get('role')}\n"
-            f"💰 {user.get('balance', 0)} VXC\n\n"
-        )
-
-    await query.edit_message_text(
-        text[:4000],
-        reply_markup=InlineKeyboardMarkup(
-            [[
-                InlineKeyboardButton(
-                    "⬅️ Назад",
-                    callback_data="admin",
-                )
-            ]]
-        ),
-    )
-
-    await safe_query_answer(query)
-
-async def admin_stores(
-    update,
-    context,
-):
-    query = update.callback_query
-
-    if not is_admin(
-        query.from_user.id
-    ):
-        await safe_query_answer(
-            query,
-            "Нет доступа.",
-        )
-        return
-
-    stores = await asyncio.to_thread(db_select, 'stores', order_by='created_at', ascending=False)
-
-    text = "🏪 Магазины:\n\n"
-
-    for store in stores:
-        members = await asyncio.to_thread(get_store_member_ids, store['id'])
-
-        text += (
-            f"#{store['id']} "
-            f"{store.get('name')}\n"
-            f"👑 Владелец: "
-            f"{store.get('owner_id')}\n"
-            f"👥 Продавцов: "
-            f"{len(members)}\n\n"
-        )
-
-    await query.edit_message_text(
-        text[:4000],
-        reply_markup=InlineKeyboardMarkup(
-            [[
-                InlineKeyboardButton(
-                    "⬅️ Назад",
-                    callback_data="admin",
-                )
-            ]]
-        ),
-    )
-
-    await safe_query_answer(query)
-
-async def admin_products(
-    update,
-    context,
-):
-    query = update.callback_query
-
-    if not is_admin(
-        query.from_user.id
-    ):
-        await safe_query_answer(
-            query,
-            "Нет доступа.",
-        )
-        return
-
-    products = await asyncio.to_thread(db_select, 'products', order_by='id', ascending=False, limit=50)
-
-    text = "📦 Товары:\n\n"
-
-    for product in products:
-        text += (
-            f"#{product.get('id')} "
-            f"{product_title(product)}\n"
-            f"💰 {product.get('price', 0)} VXC\n"
-            f"🏪 {product.get('store_id') or '—'}\n\n"
-        )
-
-    await query.edit_message_text(
-        text[:4000],
-        reply_markup=InlineKeyboardMarkup(
-            [[
-                InlineKeyboardButton(
-                    "⬅️ Назад",
-                    callback_data="admin",
-                )
-            ]]
-        ),
-    )
-
-    await safe_query_answer(query)
-
-async def admin_orders(
-    update,
-    context,
-):
-    query = update.callback_query
-
-    if not is_admin(
-        query.from_user.id
-    ):
-        await safe_query_answer(
-            query,
-            "Нет доступа.",
-        )
-        return
-
-    orders = await asyncio.to_thread(db_select, 'orders', order_by='created_at', ascending=False, limit=50)
-
-    text = "🛒 Заказы:\n\n"
-
-    for order in orders:
-        text += (
-            f"#{order.get('id')}\n"
-            f"📦 {order.get('product_name') or 'Товар'}\n"
-            f"💰 {order.get('total_price', 0)} VXC\n"
-            f"👤 Покупатель: "
-            f"{order.get('buyer_id') or order.get('user_id')}\n"
-            f"💼 Продавец: "
-            f"{order.get('seller_id') or '—'}\n"
-            f"Статус: "
-            f"{order.get('status')}\n\n"
-        )
-
-    await query.edit_message_text(
-        text[:4000],
-        reply_markup=InlineKeyboardMarkup(
-            [[
-                InlineKeyboardButton(
-                    "⬅️ Назад",
-                    callback_data="admin",
-                )
-            ]]
-        ),
-    )
-
-    await safe_query_answer(query)
-
-async def back_menu(
-    update,
-    context,
-):
-    query = update.callback_query
-
-    user = await asyncio.to_thread(get_user, query.from_user.id)
-
-    if not user:
-        await asyncio.to_thread(ensure_user, query.from_user)
-
-        user = await asyncio.to_thread(get_user, query.from_user.id)
-
-    if (
-        user
-        and user.get("role") == "seller"
-    ):
-        await query.edit_message_text(
-            "💼 Меню продавца",
-            reply_markup=seller_menu(
-                query.from_user.id
-            ),
-        )
-
-    else:
-        await query.edit_message_text(
-            "🛍 Главное меню",
-            reply_markup=buyer_menu(
-                query.from_user.id
-            ),
-        )
-
-    await safe_query_answer(query)
-
-async def api_auth_login(request):
-    if _auth_rate_limited(request, "login"):
+async def api_auth_register(request):
+    if _auth_rate_limited(request, "register"):
         return web.json_response(
             {"ok": False, "error": "too_many_attempts"},
+            status=429,
+        )
+
+    data = await _read_json_object(request)
+    if not data:
+        return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
+
+    username = str(data.get("username") or "").strip()
+    password = data.get("password")
+    if not _valid_username(username):
+        return web.json_response({
+            "ok": False,
+            "error": "invalid_username",
+            "message": "Логин должен содержать 3–24 буквы, цифры, точку, дефис или подчёркивание.",
+        }, status=400)
+    if not isinstance(password, str) or not 8 <= len(password) <= 128:
+        return web.json_response({
+            "ok": False,
+            "error": "invalid_password",
+            "message": "Пароль должен содержать от 8 до 128 символов.",
+        }, status=400)
+
+    normalized = _normalise_username(username)
+    existing = await asyncio.to_thread(
+        db_select, "app_accounts", "id", {"username_normalized": normalized}, 1
+    )
+    if existing:
+        return web.json_response({"ok": False, "error": "username_taken"}, status=409)
+
+    created = await asyncio.to_thread(
+        db_insert,
+        "app_accounts",
+        {
+            "username": username,
+            "username_normalized": normalized,
+            "password_hash": _hash_password(password),
+        },
+    )
+    if not created:
+        # A unique constraint also protects against simultaneous registrations.
+        return web.json_response({"ok": False, "error": "registration_failed"}, status=409)
+
+    account = created[0]
+    token = await asyncio.to_thread(_create_app_session, account["id"])
+    if not token:
+        return web.json_response({"ok": False, "error": "session_creation_failed"}, status=500)
+
+    return web.json_response({
+        "ok": True,
+        "token": token,
+        "expires_in": AUTH_SESSION_DAYS * 24 * 60 * 60,
+        "account": {
+            "id": account["id"],
+            "username": account["username"],
+            "telegram_linked": bool(account.get("telegram_user_id")),
+        },
+    }, status=201)
+
+def main():
+    application = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .post_init(
+            start_web_server
+        )
+        .post_shutdown(
+            stop_web_server
+        )
+        .build()
+    )
+
+    application.add_handler(
+        CommandHandler(
+            "start",
+            start,
+        )
+    )
+
+    application.add_handler(
+        CommandHandler(
+            "salary",
+            salary_command,
+        )
+    )
+    application.add_handler(CommandHandler("diagnostics", diagnostics_command))
+
+    application.add_handler(
+        CallbackQueryHandler(
+            callback_router,
+        )
+    )
+
+    application.add_handler(
+        MessageHandler(
+            filters.LOCATION,
+            location_handler,
+        )
+    )
+
+    application.add_handler(
+        MessageHandler(
+            filters.TEXT
+            & ~filters.COMMAND,
+            text_handler,
+        )
+    )
+
+    application.add_error_handler(
+        error_handler
+    )
+
+    print(
+        f"🚀 VexMart {VERSION} starting..."
+    )
+
+    application.run_polling(
+        drop_pending_updates=True
+    )
+
+if __name__ == "__main__":
+    main()
