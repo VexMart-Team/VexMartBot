@@ -15,6 +15,7 @@ from telegram import (
     Update,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    WebAppInfo,
 )
 
 from telegram.ext import (
@@ -40,6 +41,7 @@ ADMIN_IDS = {
     if admin_id.strip()
 }
 SUPERADMIN_ID = int(os.getenv("SUPERADMIN_ID", "0") or 0)
+MINI_APP_URL = "https://was-dot520.github.io/VexMartMiniApp/"
 
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
@@ -5279,6 +5281,12 @@ async def admin_panel(
     ) or "нет заказов"
 
     buttons = [
+        [
+            InlineKeyboardButton(
+                "🛍 Открыть Mini App",
+                web_app=WebAppInfo(url=MINI_APP_URL),
+            )
+        ],
         [
             InlineKeyboardButton(
                 "📊 Статистика",
