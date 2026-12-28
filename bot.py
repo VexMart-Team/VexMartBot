@@ -5953,6 +5953,173 @@ async def api_stores(request):
         "stores": stores,
     })
 
+
+def _create_store_api_record(owner_id, name):
+    """Create one store for an authenticated Telegram user."""
+    user_result = (
+        supabase.table("users")
+        .select("id")
+        .eq("id", owner_id)
+        .limit(1)
+        .execute()
+    )
+    if not user_result.data:
+        return "user_not_found", None
+
+    existing_result = (
+        supabase.table("stores")
+        .select("id,name,description,status,created_at")
+        .eq("owner_id", owner_id)
+        .limit(1)
+        .execute()
+    )
+    if existing_result.data:
+        return "store_exists", existing_result.data[0]
+
+    created_result = (
+        supabase.table("stores")
+        .insert({
+            "owner_id": owner_id,
+            "name": name,
+            "description": "",
+            "status": "open",
+        })
+        .execute()
+    )
+    created = created_result.data or []
+    if not created:
+        raise RuntimeError("Store insert returned no data")
+
+    # Match the Telegram bot's existing store-creation flow.
+    try:
+        db_update("users", {"role": "seller"}, {"id": owner_id})
+    except Exception as e:
+        print(f"[STORE ROLE UPDATE ERROR] {e}")
+
+    return "created", created[0]
+
+
+async def api_store_create(request):
+    """Create a store for the Telegram account linked to the bearer session."""
+    if _auth_rate_limited(request, "store_create"):
+        return web.json_response(
+            {"ok": False, "error": "too_many_attempts"},
+            status=429,
+        )
+
+    token = _bearer_token(request)
+    account = (
+        await asyncio.to_thread(_get_account_for_token, token)
+        if token else None
+    )
+    if not account:
+        return web.json_response(
+            {"ok": False, "error": "unauthorized"},
+            status=401,
+        )
+
+    telegram_id = account.get("telegram_user_id")
+    if not telegram_id:
+        return web.json_response(
+            {"ok": False, "error": "telegram_not_linked"},
+            status=409,
+        )
+
+    try:
+        telegram_id = int(telegram_id)
+    except (TypeError, ValueError):
+        return web.json_response(
+            {"ok": False, "error": "invalid_telegram_account"},
+            status=409,
+        )
+
+    data = await _read_json_object(request)
+    if data is None:
+        return web.json_response(
+            {"ok": False, "error": "invalid_json"},
+            status=400,
+        )
+
+    name = data.get("name")
+    if not isinstance(name, str):
+        return web.json_response(
+            {"ok": False, "error": "invalid_store_name"},
+            status=400,
+        )
+
+    name = name.strip()
+    if not name or len(name) > 100:
+        return web.json_response(
+            {
+                "ok": False,
+                "error": "invalid_store_name",
+                "message": "Название должно содержать от 1 до 100 символов.",
+            },
+            status=400,
+        )
+
+    try:
+        result, store = await asyncio.to_thread(
+            _create_store_api_record,
+            telegram_id,
+            name,
+        )
+    except Exception as e:
+        print(f"[API STORE CREATE ERROR] {e}")
+        return web.json_response(
+            {"ok": False, "error": "database_error"},
+            status=503,
+        )
+
+    if result == "user_not_found":
+        return web.json_response(
+            {"ok": False, "error": "telegram_user_not_found"},
+            status=404,
+        )
+
+    if result == "store_exists":
+        return web.json_response(
+            {
+                "ok": False,
+                "error": "store_already_exists",
+                "store": store,
+            },
+            status=409,
+        )
+
+    # Store creation remains successful even if a reward notification fails.
+    try:
+        bot = request.app["telegram_application"].bot
+        await add_xp(
+            bot,
+            telegram_id,
+            XP_STORE_CREATE,
+            "store_create",
+        )
+        await award_achievement(
+            bot,
+            telegram_id,
+            "first_store",
+        )
+    except Exception as e:
+        print(f"[STORE REWARD ERROR] {e}")
+
+    return web.json_response(
+        {
+            "ok": True,
+            "message": "Магазин создан!",
+            "store": {
+                "id": store.get("id"),
+                "name": store.get("name"),
+                "description": store.get("description"),
+                "status": store.get("status"),
+                "created_at": store.get("created_at"),
+            },
+        },
+        status=201,
+    )
+
+
 async def api_store_products(request):
     try:
         store_id = int(request.match_info["store_id"])
@@ -6019,6 +6186,7 @@ async def start_web_server(
         health,
     )
     app.router.add_get("/api/stores", api_stores)
+    app.router.add_post("/api/stores", api_store_create)
 
     # Authentication API. Secrets stay on the server; only token hashes are stored.
     app.router.add_post("/api/auth/register", api_auth_register)
