@@ -2054,6 +2054,10 @@ async def set_store_rating(
     store_id,
     rating,
 ):
+    if rating not in range(1, 6):
+        await safe_query_answer(update.callback_query, "Оценка должна быть от 1 до 5.", show_alert=True)
+        return
+
     query = update.callback_query
     user_id = query.from_user.id
 
@@ -2064,6 +2068,10 @@ async def set_store_rating(
             query,
             "Магазин не найден.",
         )
+        return
+
+    if await asyncio.to_thread(is_store_member, user_id, store_id):
+        await safe_query_answer(query, "Свой магазин оценить нельзя.", show_alert=True)
         return
 
     existing = await asyncio.to_thread(db_select, 'store_ratings', filters_dict={'store_id': store_id, 'user_id': user_id}, limit=1)
@@ -2862,6 +2870,11 @@ async def delete_store(
         )
         return
 
+    orders = await asyncio.to_thread(lambda: supabase.table("orders").select("id").eq("store_id", store_id).in_("status", ["queued", "pending", "accepted", "delivered"]).limit(1).execute().data)
+    if orders:
+        await safe_query_answer(query, "Нельзя удалить магазин: есть незавершённые заказы.", show_alert=True)
+        return
+
     products = await asyncio.to_thread(db_select, 'products', filters_dict={'store_id': store_id})
 
     for product in products:
@@ -3092,6 +3105,10 @@ async def set_product_rating(
     product_id,
     rating,
 ):
+    if rating not in range(1, 6):
+        await safe_query_answer(update.callback_query, "Оценка должна быть от 1 до 5.", show_alert=True)
+        return
+
     query = update.callback_query
     user_id = query.from_user.id
 
