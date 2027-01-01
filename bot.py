@@ -5712,6 +5712,90 @@ async def api_daily_bonus(request):
                 await award_achievement(application.bot, uid, f"daily_{days}")
     return web.json_response({"ok": True, "reward": result["reward"]})
 
+def _api_fail(error, status=400, message=None):
+    return web.json_response({"ok": False, "error": error, "message": message}, status=status)
+
+async def api_checkout(request):
+    uid = await _api_user_id(request)
+    if not uid:
+        return _api_fail("unauthorized", 401)
+    try:
+        body = await request.json()
+        items = [{"product_id": int(i["product_id"]), "quantity": int(i["quantity"])} for i in body["items"]]
+        if not 1 <= len(items) <= 50 or any(not 1 <= i["quantity"] <= 100 for i in items):
+            raise ValueError
+    except (ValueError, TypeError, KeyError):
+        return _api_fail("bad_request")
+    result = rpc_result_dict(await asyncio.to_thread(db_rpc, "checkout_vxc", {"p_buyer_id": uid, "p_product_items": items, "p_clear_cart": False}))
+    if not result:
+        return _api_fail("checkout_failed", 409, "проверьте баланс и наличие товаров")
+    application = request.app.get("telegram_application")
+    if application:
+        await award_achievement(application.bot, uid, "first_purchase")
+        await notify_order_sellers(application.bot, result.get("order_ids") or [])
+    return web.json_response({"ok": True, "order_ids": result.get("order_ids")})
+
+async def api_orders(request):
+    uid = await _api_user_id(request)
+    if not uid:
+        return _api_fail("unauthorized", 401)
+    rows = await asyncio.to_thread(db_select, "orders", "id,status,total_price,store_id", {"buyer_id": uid}, 30, "id")
+    return web.json_response({"ok": True, "orders": rows})
+
+async def api_order_action(request):
+    uid = await _api_user_id(request)
+    if not uid:
+        return _api_fail("unauthorized", 401)
+    order_id, action = int(request.match_info["order_id"]), request.match_info["action"]
+    rows = await asyncio.to_thread(db_select, "orders", filters_dict={"id": order_id, "buyer_id": uid}, limit=1)
+    if not rows:
+        return _api_fail("order_not_found", 404)
+    order = rows[0]
+    allowed = {"cancel": ("pending", "queued"), "confirm": ("delivered",)}
+    if order.get("status") not in allowed[action]:
+        return _api_fail("wrong_status", 409, "заказ уже обработан")
+    function = "cancel_order" if action == "cancel" else "confirm_order_receipt"
+    if not rpc_result_dict(await asyncio.to_thread(db_rpc, function, {"p_order_id": order_id, "p_buyer_id": uid})):
+        return _api_fail("action_failed", 409)
+    application = request.app.get("telegram_application")
+    if application and action == "cancel":
+        for member_id in await asyncio.to_thread(get_store_member_ids, order.get("store_id")):
+            await notify_user(application.bot, member_id, f"ℹ️ Покупатель отменил заказ #{order_id}.")
+    elif application:
+        await asyncio.to_thread(increment_user_counter, uid, "purchase_count", 1)
+        await add_xp(application.bot, uid, XP_PURCHASE, "purchase")
+        seller_id = order.get("seller_id")
+        if seller_id:
+            await add_xp(application.bot, seller_id, XP_SALE, "sale")
+            await notify_user(application.bot, seller_id, f"🎉 Покупатель подтвердил получение заказа #{order_id}.")
+    return web.json_response({"ok": True})
+
+async def api_transfer(request):
+    uid = await _api_user_id(request)
+    if not uid:
+        return _api_fail("unauthorized", 401)
+    try:
+        body = await request.json()
+        to, amount = str(body["to"]).strip().lstrip("@"), int(body["amount"])
+    except (ValueError, TypeError, KeyError):
+        return _api_fail("bad_request")
+    if not to or not 1 <= amount <= 1_000_000:
+        return _api_fail("bad_request")
+    if to.isdigit():
+        target = await asyncio.to_thread(get_user, int(to))
+    else:
+        users = await asyncio.to_thread(db_select, "users")
+        target = next((u for u in users if str(u.get("username") or "").casefold() == to.casefold()), None)
+    if not target or int(target["id"]) == uid:
+        return _api_fail("recipient_not_found", 404, "получатель не найден")
+    result = rpc_result_dict(await asyncio.to_thread(db_rpc, "transfer_vxc", {"p_sender_id": uid, "p_recipient_id": int(target["id"]), "p_amount": amount}))
+    if not result:
+        return _api_fail("transfer_failed", 409, "проверьте баланс")
+    application = request.app.get("telegram_application")
+    if application:
+        await notify_user(application.bot, int(target["id"]), f"💸 Тебе перевели {amount} VXC в VexMart!")
+    return web.json_response({"ok": True})
+
 async def api_auth_logout(request):
     token = _bearer_token(request)
     if not token:
@@ -6158,6 +6242,10 @@ async def start_web_server(
     app.router.add_get("/api/auth/me", api_auth_me)
     app.router.add_get("/api/wallet", api_wallet)
     app.router.add_get("/api/profile", api_profile)
+    app.router.add_post("/api/checkout", api_checkout)
+    app.router.add_get("/api/orders", api_orders)
+    app.router.add_post("/api/orders/{order_id:[0-9]+}/{action:cancel|confirm}", api_order_action)
+    app.router.add_post("/api/transfer", api_transfer)
     app.router.add_post("/api/bonus/daily", api_daily_bonus)
     app.router.add_post("/api/auth/logout", api_auth_logout)
     app.router.add_post("/api/auth/telegram/start", api_auth_telegram_start)
