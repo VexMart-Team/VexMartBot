@@ -1332,6 +1332,8 @@ def buyer_menu(user_id=None):
             ]
         )
 
+    buttons.insert(0, [InlineKeyboardButton("🛍 Открыть приложение", web_app=WebAppInfo(url=MINI_APP_URL))])
+
     return InlineKeyboardMarkup(buttons)
 
 def seller_menu(user_id):
@@ -1385,6 +1387,8 @@ def seller_menu(user_id):
                 )
             ]
         )
+
+    buttons.insert(0, [InlineKeyboardButton("🛍 Открыть приложение", web_app=WebAppInfo(url=MINI_APP_URL))])
 
     return InlineKeyboardMarkup(buttons)
 
@@ -5796,6 +5800,137 @@ async def api_transfer(request):
         await notify_user(application.bot, int(target["id"]), f"💸 Тебе перевели {amount} VXC в VexMart!")
     return web.json_response({"ok": True})
 
+async def api_seller(request):
+    uid = await _api_user_id(request)
+    if not uid:
+        return _api_fail("unauthorized", 401)
+    store = await asyncio.to_thread(get_owned_store, uid)
+    if not store:
+        return web.json_response({"ok": True, "store": None})
+    orders = await asyncio.to_thread(db_select, "orders", "id,status,total_price", {"store_id": store["id"]}, 30, "id")
+    products = await asyncio.to_thread(db_select, "products", "id,name,price", {"store_id": store["id"]})
+    return web.json_response({"ok": True, "store": {"name": store.get("name"), "open": store_is_open(store)}, "orders": orders, "products": products})
+
+async def api_seller_action(request):
+    uid = await _api_user_id(request)
+    if not uid:
+        return _api_fail("unauthorized", 401)
+    store = await asyncio.to_thread(get_owned_store, uid)
+    if not store:
+        return _api_fail("no_store", 403, "у вас нет магазина")
+    try:
+        body = await request.json()
+        action = body["action"]
+        if action == "add":
+            name, price = str(body["name"]).strip(), int(body["price"])
+            description = str(body.get("description") or "").strip()
+            if not 1 <= len(name) <= 100 or len(description) > 500 or not 1 <= price <= 1_000_000:
+                return _api_fail("bad_request", message="проверьте название и цену")
+        elif action != "toggle":
+            target = int(body["id"])
+    except (ValueError, TypeError, KeyError):
+        return _api_fail("bad_request")
+    application = request.app.get("telegram_application")
+    if action == "add":
+        if not await asyncio.to_thread(db_insert, "products", {"store_id": store["id"], "name": name, "description": description, "price": price, "cashback": 0}):
+            return _api_fail("insert_failed", 500, "товар не сохранён")
+    elif action == "toggle":
+        opening = not store_is_open(store)
+        await asyncio.to_thread(db_update, "stores", {"status": "open" if opening else "closed"}, {"id": store["id"]})
+        if opening and rpc_result_dict(await asyncio.to_thread(db_rpc, "activate_queued_orders", {"p_store_id": store["id"], "p_seller_id": uid})) is None:
+            await asyncio.to_thread(db_update, "stores", {"status": "closed"}, {"id": store["id"]})
+            return _api_fail("open_failed", 500, "не удалось открыть магазин")
+    elif action == "delete":
+        if not await asyncio.to_thread(db_select, "products", "id", {"id": target, "store_id": store["id"]}, 1):
+            return _api_fail("not_found", 404)
+        await asyncio.to_thread(db_delete, "cart", {"product_id": target})
+        await asyncio.to_thread(db_delete, "product_reviews", {"product_id": target})
+        await asyncio.to_thread(db_delete, "products", {"id": target})
+    elif action in ("accept", "reject", "deliver"):
+        rows = await asyncio.to_thread(db_select, "orders", filters_dict={"id": target, "store_id": store["id"]}, limit=1)
+        if not rows:
+            return _api_fail("not_found", 404)
+        order = rows[0]
+        if order.get("status") != ("accepted" if action == "deliver" else "pending"):
+            return _api_fail("wrong_status", 409, "заказ уже обработан")
+        function = {"accept": "accept_order", "reject": "reject_order", "deliver": "mark_order_delivered"}[action]
+        if not rpc_result_dict(await asyncio.to_thread(db_rpc, function, {"p_order_id": target, "p_seller_id": order.get("seller_id") or uid})):
+            return _api_fail("action_failed", 409)
+        if application:
+            text = {"accept": "принят", "reject": "отклонён, VXC возвращены", "deliver": "доставлен. Подтверди получение"}[action]
+            await notify_user(application.bot, order.get("buyer_id") or order.get("user_id"), f"Заказ #{target} {text}.")
+    else:
+        return _api_fail("bad_request")
+    return web.json_response({"ok": True})
+
+async def api_catalog(request):
+    products = await asyncio.to_thread(db_select, "products", "id,name,description,price,store_id,category_id")
+    categories = await asyncio.to_thread(get_categories)
+    return web.json_response({"ok": True, "products": products, "categories": [{"id": c.get("id"), "name": c.get("name")} for c in categories]})
+
+async def api_more(request):
+    uid = await _api_user_id(request)
+    if not uid:
+        return _api_fail("unauthorized", 401)
+    favorites = await asyncio.to_thread(db_select, "favorites", "product_id", {"user_id": uid})
+    tasks = await asyncio.to_thread(db_select, "tasks", "id,task,reward,completed", {"user_id": uid})
+    achievements = await asyncio.to_thread(db_select, "achievements", "id,name,description,icon")
+    earned = await asyncio.to_thread(db_select, "user_achievements", "achievement_id", {"user_id": uid})
+    earned_ids = {row.get("achievement_id") for row in earned}
+    leaders = await asyncio.to_thread(get_leaderboard, "xp")
+    return web.json_response({
+        "ok": True,
+        "favorites": [row["product_id"] for row in favorites],
+        "tasks": tasks,
+        "achievements": [{**a, "earned": a.get("id") in earned_ids} for a in achievements],
+        "leaders": [{"name": leaderboard_name(u), "xp": u.get("xp") or 0} for u in leaders],
+    })
+
+async def api_more_action(request):
+    uid = await _api_user_id(request)
+    if not uid:
+        return _api_fail("unauthorized", 401)
+    try:
+        body = await request.json()
+        action, target = body["action"], int(body["id"])
+        rating = int(body.get("rating") or 0)
+    except (ValueError, TypeError, KeyError):
+        return _api_fail("bad_request")
+    now = datetime.now(timezone.utc).isoformat()
+    if action == "favorite":
+        if not await asyncio.to_thread(get_product, target):
+            return _api_fail("not_found", 404)
+        keys = {"user_id": uid, "product_id": target}
+        if await asyncio.to_thread(db_select, "favorites", "*", keys, 1):
+            await asyncio.to_thread(db_delete, "favorites", keys)
+        else:
+            await asyncio.to_thread(db_insert, "favorites", keys)
+    elif action == "claim":
+        rows = await asyncio.to_thread(db_select, "tasks", filters_dict={"id": target, "user_id": uid}, limit=1)
+        if not rows or rows[0].get("completed") or not await asyncio.to_thread(task_condition, uid, rows[0]):
+            return _api_fail("not_ready", 409, "условие задания ещё не выполнено")
+        if not await asyncio.to_thread(db_update, "tasks", {"completed": True}, {"id": target, "user_id": uid, "completed": False}):
+            return _api_fail("claimed", 409, "награда уже получена")
+        await asyncio.to_thread(add_balance, uid, int(rows[0].get("reward") or 0))
+        application = request.app.get("telegram_application")
+        if application:
+            await add_xp(application.bot, uid, XP_TASK, "task")
+    elif action == "rate":
+        if rating not in range(1, 6):
+            return _api_fail("bad_request")
+        if not await asyncio.to_thread(db_select, "orders", "id", {"buyer_id": uid, "product_id": target, "status": "completed"}, 1):
+            return _api_fail("not_bought", 409, "сначала получите этот товар")
+        keys = {"product_id": target, "user_id": uid}
+        if await asyncio.to_thread(db_select, "product_reviews", "*", keys, 1):
+            saved = await asyncio.to_thread(db_update, "product_reviews", {"rating": rating, "updated_at": now}, keys)
+        else:
+            saved = await asyncio.to_thread(db_insert, "product_reviews", {**keys, "rating": rating})
+        if not saved:
+            return _api_fail("save_failed", 500, "оценка не сохранена")
+    else:
+        return _api_fail("bad_request")
+    return web.json_response({"ok": True})
+
 async def api_auth_logout(request):
     token = _bearer_token(request)
     if not token:
@@ -6246,6 +6381,11 @@ async def start_web_server(
     app.router.add_get("/api/orders", api_orders)
     app.router.add_post("/api/orders/{order_id:[0-9]+}/{action:cancel|confirm}", api_order_action)
     app.router.add_post("/api/transfer", api_transfer)
+    app.router.add_get("/api/seller", api_seller)
+    app.router.add_get("/api/catalog", api_catalog)
+    app.router.add_get("/api/more", api_more)
+    app.router.add_post("/api/more", api_more_action)
+    app.router.add_post("/api/seller", api_seller_action)
     app.router.add_post("/api/bonus/daily", api_daily_bonus)
     app.router.add_post("/api/auth/logout", api_auth_logout)
     app.router.add_post("/api/auth/telegram/start", api_auth_telegram_start)
