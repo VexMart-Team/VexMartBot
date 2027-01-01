@@ -224,20 +224,7 @@ def set_role(user_id, role):
     )
 
 def add_balance(user_id, amount):
-    user = get_user(user_id)
-
-    if not user:
-        return False
-
-    balance = user.get("balance", 0) or 0
-
-    db_update(
-        "users",
-        {"balance": balance + amount},
-        {"id": user_id},
-    )
-
-    return True
+    return db_rpc("add_balance_atomic", {"p_user_id": user_id, "p_amount": amount}) is True
 
 async def start_vxc_transfer(update, context):
     query = update.callback_query
@@ -1598,90 +1585,16 @@ async def claim_daily_bonus(
     query = update.callback_query
     user_id = query.from_user.id
 
-    now = datetime.now(timezone.utc)
-
-    bonus = await asyncio.to_thread(get_daily_bonus, user_id)
-
-    if not bonus:
-        created = await asyncio.to_thread(db_insert, 'daily_bonuses', {'user_id': user_id, 'last_claimed_at': now.isoformat(), 'streak': 1, 'total_claims': 1})
-
-        if not created:
-            await safe_query_answer(
-                query,
-                "❌ Не удалось получить бонус.",
-            )
-            return
-
-        reward = 20
-
-    else:
-        last = bonus.get("last_claimed_at")
-
-        if last:
-            try:
-                last_dt = datetime.fromisoformat(
-                    str(last).replace(
-                        "Z",
-                        "+00:00",
-                    )
-                )
-
-                if last_dt.tzinfo is None:
-                    last_dt = last_dt.replace(
-                        tzinfo=timezone.utc
-                    )
-
-                difference = now - last_dt
-
-                if difference < timedelta(days=1):
-                    remaining = timedelta(days=1) - difference
-
-                    hours = int(
-                        remaining.total_seconds()
-                        // 3600
-                    )
-
-                    minutes = int(
-                        (
-                            remaining.total_seconds()
-                            % 3600
-                        ) // 60
-                    )
-
-                    await safe_query_answer(
-                        query,
-                        (
-                            "🎁 Бонус уже получен!\n"
-                            f"Следующий через "
-                            f"{hours} ч. {minutes} мин."
-                        ),
-                        show_alert=True,
-                    )
-                    return
-
-                streak = bonus.get(
-                    "streak",
-                    0,
-                ) or 0
-
-                if difference <= timedelta(days=2):
-                    streak += 1
-                else:
-                    streak = 1
-
-            except Exception:
-                streak = 1
-        else:
-            streak = 1
-
-        reward = 20 + min(
-            streak * 5,
-            100,
-        )
-
-        await asyncio.to_thread(db_update, 'daily_bonuses', {'last_claimed_at': now.isoformat(), 'streak': streak, 'total_claims': (bonus.get('total_claims', 0) or 0) + 1, 'updated_at': now.isoformat()}, {'user_id': user_id})
-
-    await asyncio.to_thread(add_balance, user_id, reward)
+    result = rpc_result_dict(await asyncio.to_thread(db_rpc, "claim_daily_bonus", {"p_user_id": user_id}))
+    if not result:
+        await safe_query_answer(query, "❌ Не удалось получить бонус.")
+        return
+    if not result.get("claimed"):
+        left = _parse_datetime(result["next_at"]) - datetime.now(timezone.utc)
+        minutes = max(1, int(left.total_seconds() // 60))
+        await safe_query_answer(query, f"🎁 Бонус уже получен!\nСледующий через {minutes // 60} ч. {minutes % 60} мин.", show_alert=True)
+        return
+    reward = result["reward"]
 
     await add_xp(
         context.bot,
@@ -5748,6 +5661,40 @@ async def api_wallet(request):
     })
 
 
+async def _api_user_id(request):
+    token = _bearer_token(request)
+    account = await asyncio.to_thread(_get_account_for_token, token) if token else None
+    uid = (account or {}).get("telegram_user_id")
+    return int(uid) if uid else None
+
+async def api_profile(request):
+    uid = await _api_user_id(request)
+    if not uid:
+        return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+    xp = await asyncio.to_thread(get_user_xp, uid)
+    bonus = await asyncio.to_thread(get_daily_bonus, uid) or {}
+    last = _parse_datetime(bonus.get("last_claimed_at")) if bonus.get("last_claimed_at") else None
+    return web.json_response({
+        "ok": True, "xp": xp, "level": xp // XP_PER_LEVEL + 1,
+        "streak": bonus.get("streak") or 0,
+        "next_bonus_at": (last + timedelta(days=1)).isoformat() if last else None,
+    })
+
+async def api_daily_bonus(request):
+    uid = await _api_user_id(request)
+    if not uid:
+        return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+    result = rpc_result_dict(await asyncio.to_thread(db_rpc, "claim_daily_bonus", {"p_user_id": uid}))
+    if not result or not result.get("claimed"):
+        return web.json_response({"ok": False, "error": "bonus_unavailable"}, status=409)
+    application = request.app.get("telegram_application")
+    if application:
+        await add_xp(application.bot, uid, XP_DAILY_BONUS, "daily_bonus")
+        for days in (7, 30):
+            if result["streak"] >= days:
+                await award_achievement(application.bot, uid, f"daily_{days}")
+    return web.json_response({"ok": True, "reward": result["reward"]})
+
 async def api_auth_logout(request):
     token = _bearer_token(request)
     if not token:
@@ -6193,6 +6140,8 @@ async def start_web_server(
     app.router.add_post("/api/auth/login", api_auth_login)
     app.router.add_get("/api/auth/me", api_auth_me)
     app.router.add_get("/api/wallet", api_wallet)
+    app.router.add_get("/api/profile", api_profile)
+    app.router.add_post("/api/bonus/daily", api_daily_bonus)
     app.router.add_post("/api/auth/logout", api_auth_logout)
     app.router.add_post("/api/auth/telegram/start", api_auth_telegram_start)
     app.router.add_get("/api/auth/telegram/status", api_auth_telegram_status)
