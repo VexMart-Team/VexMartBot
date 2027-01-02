@@ -41,7 +41,7 @@ ADMIN_IDS = {
     if admin_id.strip()
 }
 SUPERADMIN_ID = int(os.getenv("SUPERADMIN_ID", "0") or 0)
-MINI_APP_URL = "https://was-dot520.github.io/VexMartMiniApp/"
+MINI_APP_URL = "https://was-dot520.github.io/VexMartMiniApp/?v=3"
 
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
