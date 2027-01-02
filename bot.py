@@ -5880,6 +5880,8 @@ async def api_more(request):
     leaders = await asyncio.to_thread(get_leaderboard, "xp")
     return web.json_response({
         "ok": True,
+        "buyers": [{"name": leaderboard_name(u), "count": u.get("purchase_count") or 0} for u in await asyncio.to_thread(get_leaderboard, "purchase_count")],
+        "sellers": [{"name": leaderboard_name(u), "count": u.get("sales_count") or 0} for u in await asyncio.to_thread(get_leaderboard, "sales_count")],
         "favorites": [row["product_id"] for row in favorites],
         "tasks": tasks,
         "achievements": [{**a, "earned": a.get("id") in earned_ids} for a in achievements],
@@ -6038,20 +6040,105 @@ async def api_admin(request):
             return _api_fail("forbidden", 403, "зарплату выдаёт только superadmin")
         try:
             body = await request.json()
+            action = body.get("action", "pay")
+            if action in ("plan_toggle", "plan_delete"):
+                plan_id = int(body["id"])
+                plans = await asyncio.to_thread(db_select, "salary_plans", filters_dict={"id": plan_id}, limit=1)
+                if not plans:
+                    return _api_fail("not_found", 404)
+                if action == "plan_delete":
+                    await asyncio.to_thread(db_delete, "salary_plans", {"id": plan_id})
+                else:
+                    await asyncio.to_thread(db_update, "salary_plans", {"active": not plans[0].get("active")}, {"id": plan_id})
+                return web.json_response({"ok": True})
             target, amount = int(body["to"]), int(body["amount"])
         except (ValueError, TypeError, KeyError):
             return _api_fail("bad_request")
         if not 1 <= amount <= 1_000_000 or not is_admin(target) or not await asyncio.to_thread(get_user, target):
             return _api_fail("bad_request", message="получатель должен быть админом")
+        if action == "plan_add":
+            try:
+                period, when = body["period"], str(body["when"]).strip()
+                if period == "monthly":
+                    item = {"day": int(when)}
+                    if not 1 <= item["day"] <= 31:
+                        raise ValueError
+                else:
+                    day, clock = when.split() if period == "weekly" else ("1", when)
+                    hour, minute = map(int, clock.split(":"))
+                    if period not in ("daily", "weekly") or not (1 <= int(day) <= 7 and 0 <= hour <= 23 and 0 <= minute <= 59):
+                        raise ValueError
+                    item = {"weekday": int(day), "hour": hour, "minute": minute}
+                first = next_salary_due(period, [item], _utc_now())
+            except (ValueError, TypeError, KeyError):
+                return _api_fail("bad_request", message="неверный формат времени")
+            record = {"recipient_id": target, "created_by": uid, "amount": amount, "period": period, "schedule": [item], "active": True, "next_run_at": first.isoformat()}
+            if not await asyncio.to_thread(db_insert, "salary_plans", record):
+                return _api_fail("save_failed", 500)
+            return web.json_response({"ok": True})
         if not await asyncio.to_thread(add_balance, target, amount):
             return _api_fail("pay_failed", 500, "не удалось начислить")
         await asyncio.to_thread(db_insert, "salary_payments", {"recipient_id": target, "amount": amount, "created_by": uid, "payment_type": "manual"})
         application = request.app.get("telegram_application")
         if application:
             await notify_user(application.bot, target, f"💰 Тебе начислена зарплата: +{amount} VXC.")
+    for name, table, columns in (("users", "users", "id,username,balance"), ("stores", "stores", "id,name,status"), ("products", "products", "id,name,price"), ("orders", "orders", "id,status,total_price"), ("categories", "categories", "id,name")):
+        result[name] = await asyncio.to_thread(db_select, table, columns, None, 30, "id")
     if result["super"]:
+        result["plans"] = await asyncio.to_thread(db_select, "salary_plans", "id,recipient_id,amount,period,active", None, 30, "id")
         result["payments"] = await asyncio.to_thread(db_select, "salary_payments", "recipient_id,amount", None, 20, "id")
     return web.json_response(result)
+
+async def api_edit(request):
+    uid = await _api_user_id(request)
+    if not uid:
+        return _api_fail("unauthorized", 401)
+    try:
+        body = await request.json()
+        action, target = body["action"], int(body.get("id") or 0)
+        name = str(body.get("name") or "").strip()
+        description = str(body.get("description") or "").strip()
+        price = int(body.get("price") or 0)
+        rating = int(body.get("rating") or 0)
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return _api_fail("bad_request")
+    if len(name) > 100 or len(description) > 500 or not 0 <= price <= 1_000_000:
+        return _api_fail("bad_request", message="слишком длинный текст или неверная цена")
+    if action == "rate":
+        if rating not in range(1, 6) or not await asyncio.to_thread(get_store, target):
+            return _api_fail("bad_request")
+        if await asyncio.to_thread(is_store_member, uid, target):
+            return _api_fail("own_store", 409, "свой магазин оценить нельзя")
+        keys = {"store_id": target, "user_id": uid}
+        if await asyncio.to_thread(db_select, "store_ratings", "*", keys, 1):
+            saved = await asyncio.to_thread(db_update, "store_ratings", {"rating": rating, "updated_at": _iso_utc(_utc_now())}, keys)
+        else:
+            saved = await asyncio.to_thread(db_insert, "store_ratings", {**keys, "rating": rating})
+    else:
+        store = await asyncio.to_thread(get_owned_store, uid)
+        if not store:
+            return _api_fail("no_store", 403, "менять может только владелец")
+        changes = {key: value for key, value in (("name", name), ("description", description)) if value}
+        if action == "product":
+            if price:
+                changes["price"] = price
+            where = {"id": target, "store_id": store["id"]}
+            table = "products"
+        elif action == "store":
+            where = {"id": store["id"]}
+            table = "stores"
+        else:
+            return _api_fail("bad_request")
+        if not changes:
+            return _api_fail("empty", message="заполните хотя бы одно поле")
+        saved = await asyncio.to_thread(db_update, table, changes, where)
+    if not saved:
+        return _api_fail("save_failed", 500, "не сохранено")
+    return web.json_response({"ok": True})
+
+async def api_map(request):
+    stores = await asyncio.to_thread(db_select, "stores", "id,name,latitude,longitude")
+    return web.json_response({"ok": True, "stores": [s for s in stores if s.get("latitude") is not None and s.get("longitude") is not None]})
 
 async def api_auth_logout(request):
     token = _bearer_token(request)
@@ -6504,6 +6591,8 @@ async def start_web_server(
     app.router.add_post("/api/orders/{order_id:[0-9]+}/{action:cancel|confirm}", api_order_action)
     app.router.add_post("/api/transfer", api_transfer)
     app.router.add_get("/api/seller", api_seller)
+    app.router.add_get("/api/map", api_map)
+    app.router.add_post("/api/edit", api_edit)
     app.router.add_post("/api/auth/webapp", api_auth_webapp)
     app.router.add_get("/api/inbox", api_inbox)
     app.router.add_post("/api/do", api_do)
