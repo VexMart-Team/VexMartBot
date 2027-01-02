@@ -5836,10 +5836,14 @@ async def api_seller_action(request):
             return _api_fail("insert_failed", 500, "товар не сохранён")
     elif action == "toggle":
         opening = not store_is_open(store)
+        queued = await asyncio.to_thread(db_select, "orders", filters_dict={"store_id": store["id"], "status": "queued"}) if opening else []
         await asyncio.to_thread(db_update, "stores", {"status": "open" if opening else "closed"}, {"id": store["id"]})
         if opening and rpc_result_dict(await asyncio.to_thread(db_rpc, "activate_queued_orders", {"p_store_id": store["id"], "p_seller_id": uid})) is None:
             await asyncio.to_thread(db_update, "stores", {"status": "closed"}, {"id": store["id"]})
             return _api_fail("open_failed", 500, "не удалось открыть магазин")
+        if application:
+            for order in queued:
+                await notify_user(application.bot, order.get("buyer_id"), f"🟢 Магазин открылся. Заказ #{order['id']} передан продавцу.")
     elif action == "delete":
         if not await asyncio.to_thread(db_select, "products", "id", {"id": target, "store_id": store["id"]}, 1):
             return _api_fail("not_found", 404)
@@ -5864,7 +5868,7 @@ async def api_seller_action(request):
     return web.json_response({"ok": True})
 
 async def api_catalog(request):
-    products = await asyncio.to_thread(db_select, "products", "id,name,description,price,store_id,category_id")
+    products = await asyncio.to_thread(db_select, "products", "*")
     categories = await asyncio.to_thread(get_categories)
     return web.json_response({"ok": True, "products": products, "categories": [{"id": c.get("id"), "name": c.get("name")} for c in categories]})
 
@@ -6041,6 +6045,11 @@ async def api_admin(request):
         try:
             body = await request.json()
             action = body.get("action", "pay")
+            if action == "plan_amount":
+                plan_id, amount = int(body["id"]), int(body["amount"])
+                if not 1 <= amount <= 1_000_000 or not await asyncio.to_thread(db_update, "salary_plans", {"amount": amount}, {"id": plan_id}):
+                    return _api_fail("bad_request")
+                return web.json_response({"ok": True})
             if action in ("plan_toggle", "plan_delete"):
                 plan_id = int(body["id"])
                 plans = await asyncio.to_thread(db_select, "salary_plans", filters_dict={"id": plan_id}, limit=1)
@@ -6139,6 +6148,144 @@ async def api_edit(request):
 async def api_map(request):
     stores = await asyncio.to_thread(db_select, "stores", "id,name,latitude,longitude")
     return web.json_response({"ok": True, "stores": [s for s in stores if s.get("latitude") is not None and s.get("longitude") is not None]})
+
+async def api_team(request):
+    uid = await _api_user_id(request)
+    if not uid:
+        return _api_fail("unauthorized", 401)
+    store = await asyncio.to_thread(get_owned_store, uid)
+    application = request.app.get("telegram_application")
+    if request.method == "GET":
+        requests_ = await asyncio.to_thread(db_select, "store_seller_requests", filters_dict={"receiver_id": uid, "status": "pending"})
+        result = {"ok": True, "requests": [{"id": r["id"], "store": r.get("store_id"), "from": r.get("sender_id")} for r in requests_], "sellers": [], "stats": None}
+        if store:
+            rows = await asyncio.to_thread(db_select, "store_sellers", filters_dict={"store_id": store["id"]})
+            orders = await asyncio.to_thread(db_select, "orders", "status,total_price", {"store_id": store["id"]})
+            done = [o for o in orders if o.get("status") in ("completed", "done")]
+            result["sellers"] = [r.get("user_id") for r in rows]
+            result["stats"] = {"orders": len(orders), "done": len(done), "revenue": sum(int(o.get("total_price") or 0) for o in done)}
+        return web.json_response(result)
+    try:
+        body = await request.json()
+        action, target = body["action"], int(body.get("id") or 0)
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return _api_fail("bad_request")
+    if action in ("apply", "invite"):
+        if action == "apply":
+            shop = await asyncio.to_thread(get_store, target)
+            sender, receiver = uid, int(shop["owner_id"]) if shop else 0
+        else:
+            shop = store
+            sender, receiver = uid, target
+        if not shop or sender == receiver or not await asyncio.to_thread(get_user, receiver):
+            return _api_fail("not_found", 404, "не найдено: пользователь должен написать боту /start")
+        if await asyncio.to_thread(is_store_member, uid if action == "apply" else receiver, shop["id"]):
+            return _api_fail("member", 409, "уже продавец этого магазина")
+        keys = {"store_id": shop["id"], "sender_id": sender, "receiver_id": receiver, "status": "pending"}
+        if await asyncio.to_thread(db_select, "store_seller_requests", "id", keys, 1):
+            return _api_fail("duplicate", 409, "уже отправлено")
+        if not await asyncio.to_thread(db_insert, "store_seller_requests", keys):
+            return _api_fail("save_failed", 500)
+        if application:
+            await notify_user(application.bot, receiver, "📨 Новая заявка в продавцы. Открой приложение: Продажи → Команда.")
+    elif action in ("accept", "reject"):
+        rows = await asyncio.to_thread(db_select, "store_seller_requests", filters_dict={"id": target, "receiver_id": uid, "status": "pending"}, limit=1)
+        shop = await asyncio.to_thread(get_store, rows[0]["store_id"]) if rows else None
+        if not shop:
+            return _api_fail("not_found", 404)
+        seller = int(rows[0]["sender_id"]) if int(shop["owner_id"]) == uid else uid
+        if action == "accept" and not await asyncio.to_thread(is_store_member, seller, shop["id"]):
+            if not await asyncio.to_thread(db_insert, "store_sellers", {"store_id": shop["id"], "user_id": seller}):
+                return _api_fail("save_failed", 500)
+            await asyncio.to_thread(set_role, seller, "seller")
+        await asyncio.to_thread(db_update, "store_seller_requests", {"status": "accepted" if action == "accept" else "rejected"}, {"id": target})
+    elif not store:
+        return _api_fail("no_store", 403, "только для владельца")
+    elif action == "delete_store":
+        orders = await asyncio.to_thread(db_select, "orders", "status", {"store_id": store["id"]})
+        if any(o.get("status") in ("queued", "pending", "accepted", "delivered") for o in orders):
+            return _api_fail("active_orders", 409, "есть незавершённые заказы")
+        for product in await asyncio.to_thread(db_select, "products", "id", {"store_id": store["id"]}):
+            await asyncio.to_thread(db_delete, "cart", {"product_id": product["id"]})
+            await asyncio.to_thread(db_delete, "product_reviews", {"product_id": product["id"]})
+        for table in ("products", "store_sellers", "store_seller_requests", "store_ratings"):
+            await asyncio.to_thread(db_delete, table, {"store_id": store["id"]})
+        await asyncio.to_thread(db_delete, "stores", {"id": store["id"]})
+        await asyncio.to_thread(set_role, uid, "buyer")
+    elif action == "product_extra":
+        where = {"id": target, "store_id": store["id"]}
+        rows = await asyncio.to_thread(db_select, "products", "*", where, 1)
+        if not rows:
+            return _api_fail("not_found", 404)
+        try:
+            changes = {}
+            if body.get("category"):
+                changes["category_id"] = int(body["category"])
+            if str(body.get("cashback") or "").strip():
+                changes["cashback"] = int(body["cashback"])
+                if not 0 <= changes["cashback"] <= int(rows[0].get("price") or 0):
+                    raise ValueError
+            image = str(body.get("image") or "").strip()
+            if image:
+                if not image.startswith("https://") or len(image) > 500:
+                    raise ValueError
+                changes["image_url"] = image
+        except (ValueError, TypeError):
+            return _api_fail("bad_request", message="кэшбэк не больше цены, фото только по https-ссылке")
+        if changes and not await asyncio.to_thread(db_update, "products", changes, where):
+            return _api_fail("save_failed", 500, "не сохранено")
+    else:
+        return _api_fail("bad_request")
+    return web.json_response({"ok": True})
+
+async def api_check(request):
+    uid = await _api_user_id(request)
+    if not uid or not is_admin(uid):
+        return _api_fail("forbidden", 403, "только для админов")
+    product_id = request.query.get("product", "")
+    if product_id.isdigit():
+        product = await asyncio.to_thread(get_product, int(product_id))
+        store = await asyncio.to_thread(get_store, product.get("store_id")) if product else None
+        user = await asyncio.to_thread(get_user, uid) or {}
+        checks = {"Товар найден": bool(product), "Магазин найден": bool(store), "Магазин открыт": bool(store) and store_is_open(store), "Хватает баланса": bool(product) and int(user.get("balance") or 0) >= int(product.get("price") or 0)}
+    else:
+        checks = {}
+        for table in ("users", "stores", "products", "orders", "categories", "tasks", "salary_plans"):
+            try:
+                await asyncio.to_thread(lambda name=table: supabase.table(name).select("*").limit(1).execute())
+                checks[f"Таблица {table}"] = True
+            except Exception:
+                checks[f"Таблица {table}"] = False
+    return web.json_response({"ok": True, "text": "\n".join(f"{'✅' if good else '❌'} {name}" for name, good in checks.items())})
+
+async def api_photo(request):
+    import base64, time
+    uid = await _api_user_id(request)
+    if not uid:
+        return _api_fail("unauthorized", 401)
+    store = await asyncio.to_thread(get_owned_store, uid)
+    try:
+        body = await request.json()
+        product_id = int(body["id"])
+        data = base64.b64decode(str(body["image"]), validate=True)
+    except (ValueError, TypeError, KeyError):
+        return _api_fail("bad_request", message="не удалось прочитать фото")
+    if not data.startswith(b"\xff\xd8\xff") or len(data) > 700_000:
+        return _api_fail("bad_request", message="фото слишком большое или не JPEG")
+    where = {"id": product_id, "store_id": store["id"]} if store else None
+    if not where or not await asyncio.to_thread(db_select, "products", "id", where, 1):
+        return _api_fail("not_found", 404, "это не ваш товар")
+    path = f"{product_id}-{int(time.time())}.jpg"
+    try:
+        bucket = supabase.storage.from_("products")
+        await asyncio.to_thread(bucket.upload, path, data, {"content-type": "image/jpeg"})
+        url = bucket.get_public_url(path)
+    except Exception as error:
+        print(f"[PHOTO UPLOAD ERROR] {error}")
+        return _api_fail("upload_failed", 500, "хранилище не приняло фото")
+    if not await asyncio.to_thread(db_update, "products", {"image_url": url}, where):
+        return _api_fail("save_failed", 500, "фото не сохранено")
+    return web.json_response({"ok": True})
 
 async def api_auth_logout(request):
     token = _bearer_token(request)
@@ -6592,6 +6739,10 @@ async def start_web_server(
     app.router.add_post("/api/transfer", api_transfer)
     app.router.add_get("/api/seller", api_seller)
     app.router.add_get("/api/map", api_map)
+    app.router.add_get("/api/team", api_team)
+    app.router.add_post("/api/team", api_team)
+    app.router.add_get("/api/check", api_check)
+    app.router.add_post("/api/photo", api_photo)
     app.router.add_post("/api/edit", api_edit)
     app.router.add_post("/api/auth/webapp", api_auth_webapp)
     app.router.add_get("/api/inbox", api_inbox)
