@@ -5811,6 +5811,18 @@ async def api_seller(request):
     products = await asyncio.to_thread(db_select, "products", "id,name,price", {"store_id": store["id"]})
     return web.json_response({"ok": True, "store": {"name": store.get("name"), "open": store_is_open(store)}, "orders": orders, "products": products})
 
+CATEGORY_WORDS = {
+    "Еда и напитки": ("еда", "напит", "лимонад", "сок", "вода", "чай", "печень", "конфет", "хлеб", "яблок", "пицц", "чипс", "шоколад"),
+    "Стройматериалы": ("кам", "камен", "палк", "палоч", "доск", "кирпич", "гвозд", "песок", "бревн", "веревк"),
+    "Природа": ("лист", "цвет", "шишк", "желуд", "ракушк", "трав", "воздух"),
+    "Игрушки": ("игрушк", "машинк", "кукл", "мяч", "конструктор", "наклейк"),
+}
+
+def detect_category(text):
+    words = "".join(c if c.isalnum() else " " for c in text.casefold().replace("ё", "е")).split()
+    name = next((title for word in words for title, roots in CATEGORY_WORDS.items() if any(word.startswith(r) and (len(r) > 3 or len(word) <= len(r) + 2) for r in roots)), "Разное")
+    return next((c.get("id") for c in get_categories() if c.get("name") == name), None)
+
 async def api_seller_action(request):
     uid = await _api_user_id(request)
     if not uid:
@@ -5832,7 +5844,11 @@ async def api_seller_action(request):
         return _api_fail("bad_request")
     application = request.app.get("telegram_application")
     if action == "add":
-        if not await asyncio.to_thread(db_insert, "products", {"store_id": store["id"], "name": name, "description": description, "price": price, "cashback": 0}):
+        record = {"store_id": store["id"], "name": name, "description": description, "price": price, "cashback": 0}
+        category_id = await asyncio.to_thread(detect_category, f"{name} {description}")
+        if category_id:
+            record["category_id"] = category_id
+        if not await asyncio.to_thread(db_insert, "products", record):
             return _api_fail("insert_failed", 500, "товар не сохранён")
     elif action == "toggle":
         opening = not store_is_open(store)
